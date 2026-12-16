@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'claude-code/testing'
 import {
-  age, capNotes, diffNotices, drainNotices, holdWarning, isCardLive, isCardRemovable, isDirty, isInside, listFor,
-  labels, machineLine, matchHolds, mergeConfig, normPath, parseCard, parseConfig, parseGitStatus, parseRegistryEntry,
-  peerLine, relPath, renderBoard, renderStartNote, snapshot,
+  age, aheadInLine, capNotes, diffNotices, drainNotices, estimate, holdWarning, isCardLive, isCardRemovable, isDirty, isInside,
+  isLockStale, isPossiblyStale, listFor, labels, machineBlock, machineLine, matchHolds, matchMachine,
+  mergeConfig, normPath, parseCard, parseConfig, parseDuration, parseGitStatus, parseMachineCard, parseRegistryEntry, peerLine,
+  relPath, renderBoard, renderMachineNote, renderStartNote, snapshot, standingHolds, wakeText,
 } from '../hooks/core.ts'
-import type { Card, Peer } from '../hooks/core.ts'
+import type { Card, Hold, MachineCard, MachinePeer, MachineRun, Peer } from '../hooks/core.ts'
 
 const NOW = Date.parse('2026-10-21T12:00:00.000Z')
 const ago = (ms: number) => new Date(NOW - ms).toISOString()
@@ -58,9 +59,9 @@ describe('git status', () => {
 describe('config', () => {
   test('keeps valid resources and patterns, drops the rest', () => {
     const c = parseConfig(JSON.stringify({ holds: { build: ['npm run build', 3, ''], 'bad name!': ['x'], deploy: 'no' } }))
-    expect(c).toEqual({ holds: { build: ['npm run build'] }, machines: [] })
-    expect(parseConfig('not json')).toEqual({ holds: {}, machines: [] })
-    expect(parseConfig(undefined)).toEqual({ holds: {}, machines: [] })
+    expect(c).toEqual({ holds: { build: ['npm run build'] }, machines: [], machine: {} })
+    expect(parseConfig('not json')).toEqual({ holds: {}, machines: [], machine: {} })
+    expect(parseConfig(undefined)).toEqual({ holds: {}, machines: [], machine: {} })
   })
   test('keeps machines with a valid desk, drops the rest, caps the list', () => {
     const c = parseConfig(JSON.stringify({
@@ -81,13 +82,14 @@ describe('config', () => {
   })
   test('the project file wins resource by resource, and its machines replace the user list', () => {
     const desk = { desk: 'server-desk', workers: 'srv-', about: '' }
-    const merged = mergeConfig({ holds: { build: ['make'], test: ['npm test'] }, machines: [desk] }, { holds: { build: ['Build-All'] }, machines: [] })
-    expect(merged).toEqual({ holds: { build: ['Build-All'], test: ['npm test'] }, machines: [desk] })
+    const merged = mergeConfig({ holds: { build: ['make'], test: ['npm test'] }, machines: [desk], machine: {} }, { holds: { build: ['Build-All'] }, machines: [], machine: {} })
+    expect(merged.holds).toEqual({ build: ['Build-All'], test: ['npm test'] })
+    expect(merged.machines).toEqual([desk])
     const other = { desk: 'other-desk', workers: '', about: '' }
-    expect(mergeConfig({ holds: {}, machines: [desk] }, { holds: {}, machines: [other] }).machines).toEqual([other])
+    expect(mergeConfig({ holds: {}, machines: [desk], machine: {} }, { holds: {}, machines: [other], machine: {} }).machines).toEqual([other])
   })
   test('matches commands case-insensitively, several resources at once', () => {
-    const c = { holds: { build: ['build-all'], deploy: ['Deploy-Module'] }, machines: [] }
+    const c = { holds: { build: ['build-all'], deploy: ['Deploy-Module'] }, machines: [], machine: {} }
     expect(matchHolds('& tools\\Build-All.ps1; tools\\Deploy-Module.ps1 -Build', c)).toEqual(['build', 'deploy'])
     expect(matchHolds('git status', c)).toEqual([])
   })
@@ -229,5 +231,127 @@ describe('notices', () => {
     const holder = peer(card({ name: 'art', holds: [{ resource: 'build', since: ago(120_000), how: 'command', command: 'make', files: [], filesTotal: 0 }] }))
     expect(holdWarning('build', [holder], NOW, 'pause')).toBe('roster: build is held by art for 2m (make). Nothing ran. Wait for it (you get a note when it is free), ask the holder, or run the same command again to go ahead anyway.')
     expect(holdWarning('build', [holder], NOW, 'warn')).toBe('roster: build is held by art for 2m (make). This ran alongside it.')
+  })
+})
+
+describe('machine', () => {
+  const user = (machine: unknown, holds: unknown = {}) => parseConfig(JSON.stringify({ machine, holds }))
+  const none = parseConfig(undefined)
+  const gpuHold = (over: Partial<Hold> = {}): Hold => ({ resource: 'gpu', since: ago(40 * 60_000), how: 'manual', files: [], filesTotal: 0, ...over })
+  const mcard = (over: Partial<MachineCard> = {}): MachineCard => ({
+    roster: 1, sessionId: 'c1', configDir: '/h/.claude', name: 'comfy-pc', root: '/p/comfy-studio', updatedAt: ago(5_000), holds: [], waiting: [], ...over,
+  })
+  const mpeer = (c: MachineCard): MachinePeer => ({ sessionId: c.sessionId, name: c.name, card: c })
+
+  test('reads a list as run patterns and an object as run, start, stop and shared', () => {
+    const c = user({ gpu: ['bl.cmd run', 3], ram: { shared: false, start: ['wan'] }, 'bad name!': ['x'], vram: 'no' })
+    expect(c.machine).toEqual({ gpu: { run: ['bl.cmd run'], start: [], stop: [] }, ram: { shared: false, run: [], start: ['wan'], stop: [] } })
+  })
+  test('built-ins: gpu one at a time, ram and cpu shared, with no config at all', () => {
+    const m = mergeConfig(none, none).machine
+    expect(m.gpu?.shared).toBe(false)
+    expect(m.ram?.shared).toBe(true)
+    expect(m.cpu?.shared).toBe(true)
+  })
+  test('the user decides shared; a project adds patterns but cannot change it', () => {
+    const m = mergeConfig(user({ gpu: ['bl run'], render: { start: ['farm'] } }), user({ gpu: { shared: true, run: ['qgraphs'] }, render: { shared: true } })).machine
+    expect(m.gpu).toEqual({ shared: false, run: ['bl run', 'qgraphs'], start: [], stop: [] })
+    expect(m.render?.shared).toBe(false)
+    expect(mergeConfig(none, user({ lab: { shared: true } })).machine.lab?.shared).toBe(true)
+  })
+  test('a holds entry named like a machine resource stays a machine resource', () => {
+    const c = mergeConfig(none, user({}, { gpu: ['render.sh'], build: ['make'] }))
+    expect(c.holds).toEqual({ build: ['make'] })
+    expect(c.machine.gpu?.run).toEqual(['render.sh'])
+  })
+  test('a stop pattern wins over a start, a start over a run, all ignoring case', () => {
+    const c = mergeConfig(user({ gpu: { run: ['main.py'], start: ['main.py --port'], stop: ['stop-process'] } }), none)
+    expect(matchMachine('python MAIN.PY --port 8199', c)).toEqual({ take: [{ resource: 'gpu', pattern: 'main.py --port', how: 'started' }], stop: [] })
+    expect(matchMachine('python main.py --cpu', c).take[0]?.how).toBe('command')
+    expect(matchMachine('Get-NetTCPConnection | Stop-Process', c)).toEqual({ take: [], stop: ['gpu'] })
+    expect(matchMachine('git status', c)).toEqual({ take: [], stop: [] })
+  })
+  test('durations read as people write them', () => {
+    expect(parseDuration('3h')).toBe(3 * 3_600_000)
+    expect(parseDuration('1h30m')).toBe(90 * 60_000)
+    expect(parseDuration('90s')).toBe(90_000)
+    expect(parseDuration(' 20 m ')).toBe(20 * 60_000)
+    expect(parseDuration('45')).toBe(45 * 60_000)
+    expect(parseDuration(10)).toBe(10 * 60_000)
+    for (const bad of ['soon', '3x', '', '0m', -5, undefined, '1h soon']) expect(parseDuration(bad)).toBe(null)
+  })
+  test('an estimate is the longest of the last five good runs of the same pattern', () => {
+    const run = (secs: number, pattern = 'bl run', ok: boolean | null = true): MachineRun => ({
+      resource: 'gpu', pattern, by: 'x', root: '/p', ok, startedAt: ago(1_000_000), endedAt: ago(1_000_000 - secs * 1000),
+    })
+    expect(estimate([run(900), run(10), run(95), run(90), run(100), run(30), run(2000, 'bl run', false), run(9000, 'other')], 'bl run')).toBe(100_000)
+    // A quick command sharing the pattern does not shorten a long job's estimate.
+    expect(estimate([run(46), run(1)], 'bl run')).toBe(46_000)
+    expect(estimate([run(60)], 'other run')).toBe(null)
+    expect(estimate([run(60)], undefined)).toBe(null)
+  })
+  test('possibly stale: a quarter past its estimate (five minutes at least), or an hour with none', () => {
+    expect(isPossiblyStale(gpuHold({ since: ago(4 * 60_000), expectMs: 95_000 }), NOW)).toBe(false)
+    expect(isPossiblyStale(gpuHold({ since: ago(7 * 60_000), expectMs: 95_000 }), NOW)).toBe(true)
+    expect(isPossiblyStale(gpuHold({ since: ago(3.5 * 3_600_000), expectMs: 3 * 3_600_000 }), NOW)).toBe(false)
+    expect(isPossiblyStale(gpuHold({ since: ago(3.9 * 3_600_000), expectMs: 3 * 3_600_000 }), NOW)).toBe(true)
+    expect(isPossiblyStale(gpuHold({ since: ago(59 * 60_000) }), NOW)).toBe(false)
+    expect(isPossiblyStale(gpuHold({ since: ago(61 * 60_000) }), NOW)).toBe(true)
+  })
+  test('the block says who, how long, and what to do next', () => {
+    const holder = (hold: Hold) => [{ sessionId: 'c1', name: 'comfy-pc', root: '/p/comfy-studio', hold }]
+    const soon = machineBlock('gpu', holder(gpuHold({ since: ago(60_000), expectMs: 3 * 60_000 })), NOW)
+    expect(soon).toContain('gpu held by comfy-pc in comfy-studio for 1m, expects ~3m.')
+    expect(soon).toContain('call mcp__roster__wait with resource "gpu" to wait here')
+    expect(machineBlock('gpu', holder(gpuHold({ expectMs: 3 * 3_600_000 })), NOW)).toContain('Meanwhile do other work or end your turn')
+    expect(machineBlock('gpu', holder(gpuHold({ since: ago(4 * 60_000), expectMs: 3 * 60_000 })), NOW)).toContain('It is due to be free about now')
+    const stale = machineBlock('gpu', holder(gpuHold({ since: ago(2 * 3_600_000) })), NOW)
+    expect(stale).toContain('possibly stale')
+    expect(stale).toContain('Ask comfy-pc (SendMessage) whether it still needs gpu.')
+  })
+  test('first in line: the earliest wait, until it has seen the resource free for three minutes', () => {
+    const early = mpeer(mcard({ sessionId: 'a', name: 'early', waiting: [{ resource: 'gpu', since: ago(300_000) }] }))
+    const late = mpeer(mcard({ sessionId: 'b', name: 'late', waiting: [{ resource: 'gpu', since: ago(100_000) }] }))
+    expect(aheadInLine([late, early], 'gpu', undefined, NOW)?.name).toBe('early')
+    expect(aheadInLine([late], 'gpu', { resource: 'gpu', since: ago(200_000) }, NOW)).toBe(null)
+    const lapsed = mpeer(mcard({ waiting: [{ resource: 'gpu', since: ago(600_000), freeSeenAt: ago(4 * 60_000) }] }))
+    expect(aheadInLine([lapsed], 'gpu', undefined, NOW)).toBe(null)
+    expect(aheadInLine([early], 'ram', undefined, NOW)).toBe(null)
+  })
+  test('a hold the person freed no longer stands; one taken after does', () => {
+    const c = mcard({ holds: [gpuHold({ since: ago(600_000) }), gpuHold({ resource: 'ram', since: ago(600_000) })] })
+    expect(standingHolds(c, { gpu: ago(60_000) }).map(h => h.resource)).toEqual(['ram'])
+    expect(standingHolds(mcard({ holds: [gpuHold({ since: ago(10_000) })] }), { gpu: ago(60_000) }).length).toBe(1)
+  })
+  test('the start note costs nothing while nothing on the machine is held or awaited, patterns or not', () => {
+    const configured = mergeConfig(user({ gpu: ['bl run'] }), none)
+    expect(renderMachineNote(configured, [], { holds: [], waiting: [] }, {}, NOW)).toEqual([])
+    const lines = renderMachineNote(configured, [mpeer(mcard({ holds: [gpuHold({ expectMs: 3 * 3_600_000 })] }))], { holds: [], waiting: [] }, {}, NOW)
+    expect(lines[0]).toBe('This machine, across all folders (gpu one at a time; commands that use them hold them on their own):')
+    expect(lines[1]).toBe('- gpu held by comfy-pc in comfy-studio for 40m, expects ~3h')
+  })
+  test('a wake message tells the first in line it has three minutes', () => {
+    expect(wakeText('gpu', 'comfy-pc', 'released')).toBe('roster: gpu is free now (comfy-pc released it). You are first in line: run your command again within 3m, or the next in line gets it.')
+    expect(wakeText('gpu', 'FC-main', 'passed')).toContain('(FC-main let its turn pass)')
+    expect(wakeText('gpu', 'old', 'ended')).toContain("(old's session ended)")
+  })
+  test('a claim stands while its owner lives; it can be taken over once the owner is gone or the person freed it', () => {
+    const lock = { sessionId: 'c1', name: 'comfy-pc', since: ago(10 * 60_000) }
+    const live = new Set(['c1'])
+    expect(isLockStale(lock, 0, live, new Set(), undefined, NOW)).toBe(false)
+    expect(isLockStale(lock, 0, new Set(['other']), new Set(), undefined, NOW)).toBe(true)
+    // A claim made a moment ago stands even before its owner shows anywhere.
+    expect(isLockStale({ ...lock, since: ago(10_000) }, 0, new Set(['other']), new Set(), undefined, NOW)).toBe(false)
+    // Two signs it is gone: a fresh machine card keeps it, even when the session list misses its owner.
+    expect(isLockStale(lock, 0, new Set(['other']), new Set(['c1']), undefined, NOW)).toBe(false)
+    expect(isLockStale(lock, 0, null, new Set(['c1']), undefined, NOW)).toBe(false)
+    expect(isLockStale(lock, 0, null, new Set(), undefined, NOW)).toBe(true)
+    expect(isLockStale(lock, 0, live, new Set(), ago(60_000), NOW)).toBe(true)
+    expect(isLockStale(null, NOW - 120_000, live, new Set(), undefined, NOW)).toBe(true)
+    expect(isLockStale(null, NOW - 10_000, live, new Set(), undefined, NOW)).toBe(false)
+  })
+  test('a machine card parses and fills what is missing', () => {
+    expect(parseMachineCard(JSON.stringify({ sessionId: 's', name: 'n', holds: [{ resource: 'gpu' }], waiting: [{ resource: 'gpu', since: ago(1) }] }))?.holds).toEqual([])
+    expect(parseMachineCard('{}')).toBe(null)
   })
 })

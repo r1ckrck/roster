@@ -1,8 +1,8 @@
 # roster
 
-A Claude Code mod for several agents working in one folder. Each agent can see who else is there, what they have changed and not yet committed, and which shared resources (a build, a deploy, a dev server) they hold, so it can look things up instead of asking. Talking stays with Claude Code's own peer messaging (`/peers`, SendMessage).
+A Claude Code mod for several agents working in one folder, and for agents across folders sharing one machine's GPU. Each agent can see who else is there, what they have changed and not yet committed, and which shared resources (a build, a deploy, a dev server) they hold, so it can look things up instead of asking. Talking stays with Claude Code's own peer messaging (`/peers`, SendMessage).
 
-Nothing is ever blocked except one optional pause, and no file is ever locked.
+No file is ever locked. Inside a project, nothing is blocked except one optional pause; across the machine, a one-at-a-time resource such as the GPU runs one holder at a time.
 
 ## Install
 
@@ -14,7 +14,7 @@ Answer `y` to add the marketplace, then choose the **user** scope. It is then on
 
 Update with `claude plugin update roster`, then `/reload-plugins` in open sessions.
 
-Needs Claude Code 2.1.296 or later (the mod API is early access). Peer messaging needs 2.1.224 on macOS and 2.1.234 on Windows.
+Needs Claude Code 2.1.339 or later (the mod API is early access). Peer messaging needs 2.1.224 on macOS and 2.1.234 on Windows.
 
 **Keep the cards out of git:** add `.claude/live/` to the project's `.gitignore`, or `**/.claude/live/` to your global ignore file (`~/.config/git/ignore`) to cover every repo at once. roster never edits your files; it says once per project if git would pick the cards up.
 
@@ -27,7 +27,7 @@ Needs Claude Code 2.1.296 or later (the mod API is early access). Peer messaging
 | The agent edits a file a peer has also changed | Adds one line after the edit, once per file and peer. Both can keep editing. |
 | A command needs a resource a peer holds | Pauses it once with the holder's name and how long they have had it. Running the same command again goes ahead (see Settings). |
 | A command holds a resource | Marks the hold on the card while it runs, then records the run in `runs/<resource>.json`: who, when, whether it worked, which changed files went in. |
-| A peer joins, leaves, takes or frees a hold | One line on the agent's next tool call or prompt. Nothing else interrupts. |
+| A peer joins, leaves, takes or frees a hold | One line on the agent's next tool call or prompt. Nothing else interrupts, apart from a message to the first agent in line for a machine resource that has come free. |
 | The session closes | Deletes its card and frees its holds. A crashed session's card is removed by the next session that looks. |
 
 "The project" is the git repository (its main working tree), or the folder itself outside git. Sessions in the project without roster still show, just without a card.
@@ -60,6 +60,43 @@ A resource is held either by a command matching a pattern, or by the agent throu
 
 A pattern matches when it appears anywhere in a Bash or PowerShell command, ignoring case. A command run in the background keeps its hold until the agent releases it.
 
+## Machine resources
+
+Some resources belong to the whole machine, not one folder: two agents in different projects rendering at once fight over one GPU. Machine holds are seen by every session on the machine, whatever folder it works in.
+
+| Resource | Rule |
+|---|---|
+| `gpu` | One holder at a time. A command or hold that needs it while someone else has it does not run, and there is no going ahead anyway. |
+| `ram`, `cpu` | Shared. Holding one only shows others who is using it; nothing waits. |
+
+These three exist with no setup. Patterns say which commands take them, in `machine` in `~/.claude/roster.json`:
+
+```json
+{ "machine": {
+    "gpu": { "run": ["bl.cmd run", "qgraphs"], "start": ["main.py --port"], "stop": ["Stop-Process"] },
+    "ram": ["wan_batch"]
+} }
+```
+
+- `run`: held while the command runs (until released, when it runs in the background). A plain list means `run`.
+- `start` / `stop`: a start command, such as launching a render server, holds the resource until a stop command runs, the agent releases it, or the session ends.
+- `shared`: `true` or `false`, to set the rule for a resource of your own (one at a time when left out). For the built-ins and resources in the user's file, only the user's file decides it; a project's `.claude/roster.json` can add patterns.
+- A pattern matches anywhere in a command, so name the program with it: `python qgraphs` rather than `qgraphs`, which would also catch `git add qgraphs.py` and stop it while the GPU is busy. A stop pattern wins over a start or run pattern in the same command, and runs whoever holds the resource, so keep it specific too: `Stop-Process python` would end another folder's render.
+- `gpu`, `ram` and `cpu` always mean the machine's: a project `holds` entry with one of those names becomes a `run` pattern of it, so a project hold named `cpu` or `ram` no longer pauses anyone.
+
+**When the GPU is taken:**
+
+- **Estimate.** Each hold carries how long it should take: the longest of the last five runs of the same pattern (erring long, since one pattern may cover quick and long jobs), or what the agent gave (`mcp__roster__hold` with `expect`, e.g. `"3h"`). Others see "gpu held by comfy-pc in comfy-studio for 40m, expects ~3h".
+- **One at a time, for sure.** Taking `gpu` claims `~/.claude/roster/locks/gpu.json`, which only one session can create; a claim whose session is gone is taken over.
+- **In line.** A refused agent is put in line. When the holder releases, its session ends, or a crashed holder is cleaned up, roster messages the first in line, which wakes a session waiting idle; a waiter that finds itself first with nobody having told it tells itself. It has three minutes to take it; if it doesn't, it leaves the line and the next is messaged. `mcp__roster__release` on a resource you only wait for takes you out of the line, and tells the next.
+- **Waiting in place.** `mcp__roster__wait` waits for the resource inside one tool call (15 minutes by default, 60 at most), then returns so the agent runs its command.
+- **Possibly stale.** A hold a quarter past its estimate (five minutes at least), or an hour old with none, is marked possibly stale. Its holder is told once, by message, and agents refused by it are told to ask it whether it still needs the resource. A run freed by the person, cut by a session's end or a failed start is kept out of later estimates.
+- **Last resort.** `/roster free gpu` frees it from whoever holds it.
+
+Nothing about the machine reaches an agent while nothing is held: the start note gains machine lines only while a one-at-a-time resource is held or awaited, other sessions are not told of holds taken and freed, and only the first in line is messaged. Several commands of one session on the GPU at once (parallel subagents) share its hold, which ends with the last of them. A resumed session does not take back the holds of the process that ran before it.
+
+Files: `~/.claude/roster/machine/<session-id>.json` (a session's machine holds and places in line, present only while it has some), `~/.claude/roster/locks/<resource>.json` (the claim on a one-at-a-time resource), `~/.claude/roster/runs/<resource>.json` (the last 20 runs, for estimates and the board), `~/.claude/roster/freed.json` (`/roster free`).
+
 ## For agents
 
 The start note is all an agent needs; these tools are listed in it and load through ToolSearch:
@@ -69,8 +106,9 @@ The start note is all an agent needs; these tools are listed in it and load thro
 | `mcp__roster__board` | Everyone in the project at a glance, with changed files, holds, notes and the last runs. |
 | `mcp__roster__hold` / `mcp__roster__release` | Holds or frees a resource no pattern covers, such as a running app being play-tested. |
 | `mcp__roster__update` | Sets ready or work in progress, and up to ten short notes for peers. |
+| `mcp__roster__wait` | Waits until a one-at-a-time machine resource such as `gpu` is free and the agent is first in line. |
 
-`/roster` shows the same board to you.
+`/roster` shows the same board to you; `/roster free <resource>` frees a machine resource.
 
 ## Settings
 
@@ -86,6 +124,7 @@ One, in `/config` under roster:
 - One machine only: cards are files, and liveness comes from Claude Code's local session list (`~/.claude/sessions`). That list belongs to Claude Code and may change; roster then falls back to each card's own heartbeat, and a dead card lingers up to ten minutes.
 - Outside git, changed files are the agent's latest edits rather than uncommitted ones.
 - Several OS users can share a folder: each card names the Claude folder it came from, and a card from another user's Claude folder goes by its heartbeat, since that user's sessions are not in this one's list.
+- Machine holds cover sessions that share one Claude folder (one OS user, or one `CLAUDE_CONFIG_DIR`). They see only what agents run or declare: a render started by hand in Blender or ComfyUI's own app is invisible.
 
 ## Other machines
 

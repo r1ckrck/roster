@@ -8,6 +8,17 @@ export const MAX_HOLD_FILES = 20
 export const MAX_RUN_FILES = 100
 export const MAX_NOTICES = 6
 export const MAX_MACHINES = 3
+export const MAX_MACHINE_RUNS = 20
+/** How many past runs of the same pattern an estimate looks at. */
+export const ESTIMATE_RUNS = 5
+/** A hold with no estimate counts as possibly stale after this long. */
+export const NO_ESTIMATE_STALE_MS = 60 * 60_000
+/** Past its estimate by a quarter of it, and at least this, a hold counts as possibly stale. */
+export const STALE_GRACE_MS = 5 * 60_000
+/** How long the first in line keeps first claim once it has seen the resource free. */
+export const FIRST_CLAIM_MS = 3 * 60_000
+export const WAIT_DEFAULT_MIN = 15
+export const WAIT_MAX_MIN = 60
 export const RESOURCE = /^[A-Za-z0-9._-]{1,40}$/
 export const SESSION_NAME = /^[A-Za-z0-9._-]{1,64}$/
 
@@ -16,11 +27,15 @@ export type Ready = 'ready' | 'wip'
 export type Hold = {
   resource: string
   since: string
-  how: 'command' | 'background' | 'manual'
+  /** `started`: a machine hold taken by a start pattern, kept until a stop pattern. */
+  how: 'command' | 'background' | 'manual' | 'started'
   command?: string
   note?: string
   files: string[]
   filesTotal: number
+  /** Machine holds: the pattern that took it, and how long it is expected to last. */
+  pattern?: string
+  expectMs?: number
 }
 
 export type Card = {
@@ -73,7 +88,44 @@ export type Peer = {
 /** Another machine's front desk: a session that starts workers there on request. */
 export type Machine = { desk: string; workers: string; about: string }
 
-export type Config = { holds: Record<string, string[]>; machines: Machine[] }
+/**
+ * A resource of the whole machine (the GPU, RAM), seen from every folder.
+ * `run` patterns hold it while their command runs; `start` patterns hold it
+ * until a `stop` pattern runs. A `shared` one never blocks, only shows; absent
+ * means one holder at a time, unless a built-in says otherwise.
+ */
+export type MachineResource = { shared?: boolean; run: string[]; start: string[]; stop: string[] }
+
+export type Config = { holds: Record<string, string[]>; machines: Machine[]; machine: Record<string, MachineResource> }
+
+/** Known without config: one program at a time on the GPU; RAM and CPU are shared by nature. */
+export const BUILTIN_MACHINE: Readonly<Record<string, MachineResource>> = {
+  gpu: { shared: false, run: [], start: [], stop: [] },
+  ram: { shared: true, run: [], start: [], stop: [] },
+  cpu: { shared: true, run: [], start: [], stop: [] },
+}
+
+/** A session's machine holds and the machine resources it waits for, in `<Claude folder>/roster/machine/`. */
+export type MachineCard = {
+  roster: number
+  sessionId: string
+  configDir: string
+  name: string
+  root: string
+  updatedAt: string
+  /** The Claude Code process that wrote it: a resumed session is a new process, and its old holds are gone. */
+  pid?: string
+  holds: Hold[]
+  waiting: Wait[]
+}
+
+/** In line for a machine resource since `since`; `freeSeenAt` once its owner saw it free; `wokenAt` once it was told. */
+export type Wait = { resource: string; since: string; freeSeenAt?: string; wokenAt?: string }
+
+export type MachineRun = { resource: string; pattern?: string; by: string; root: string; startedAt: string; endedAt: string; ok: boolean | null }
+
+/** A live session with a machine card. */
+export type MachinePeer = { sessionId: string; name: string; card: MachineCard }
 
 // ---------- paths ----------
 
@@ -131,18 +183,45 @@ export function isDirty(rel: string, dirty: readonly string[], isWin: boolean): 
 
 // ---------- config and holds ----------
 
+const patternList = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((p): p is string => typeof p === 'string' && p.trim() !== '') : []
+
+/**
+ * A machine entry as written: a list is its `run` patterns; an object may say
+ * `shared` and give `run`, `start` and `stop`. `shared` stays absent unless
+ * written, so the merge can tell a choice from a default.
+ */
+function parseMachineEntry(v: unknown): MachineResource | null {
+  if (Array.isArray(v)) return { run: patternList(v), start: [], stop: [] }
+  if (!v || typeof v !== 'object') return null
+  const o = v as Record<string, unknown>
+  return {
+    ...(typeof o.shared === 'boolean' ? { shared: o.shared } : {}),
+    run: patternList(o.run), start: patternList(o.start), stop: patternList(o.stop),
+  }
+}
+
 export function parseConfig(text: string | undefined): Config {
   const holds: Record<string, string[]> = {}
   const machines: Machine[] = []
-  if (!text) return { holds, machines }
+  const machine: Record<string, MachineResource> = {}
+  if (!text) return { holds, machines, machine }
   let raw: unknown
-  try { raw = JSON.parse(text) } catch { return { holds, machines } }
+  try { raw = JSON.parse(text) } catch { return { holds, machines, machine } }
   const h = (raw as { holds?: unknown })?.holds
   if (h && typeof h === 'object') {
     for (const [resource, patterns] of Object.entries(h as Record<string, unknown>)) {
       if (!RESOURCE.test(resource) || !Array.isArray(patterns)) continue
-      const list = patterns.filter((p): p is string => typeof p === 'string' && p.trim() !== '')
+      const list = patternList(patterns)
       if (list.length) holds[resource] = list
+    }
+  }
+  const mr = (raw as { machine?: unknown })?.machine
+  if (mr && typeof mr === 'object' && !Array.isArray(mr)) {
+    for (const [name, v] of Object.entries(mr as Record<string, unknown>)) {
+      if (!RESOURCE.test(name)) continue
+      const entry = parseMachineEntry(v)
+      if (entry) machine[name.toLowerCase()] = entry
     }
   }
   const m = (raw as { machines?: unknown })?.machines
@@ -158,15 +237,60 @@ export function parseConfig(text: string | undefined): Config {
       })
     }
   }
-  return { holds, machines }
+  return { holds, machines, machine }
 }
 
-/** The project's file wins over the user's: resource by resource, and machines as a whole list. */
+const union = (a: readonly string[], b: readonly string[]) => [...new Set([...a, ...b])]
+
+/**
+ * The project's file wins over the user's: resource by resource, and machines
+ * as a whole list. Machine resources are the machine's: the built-ins, then the
+ * user's file, which alone decides `shared` for a resource it or a built-in
+ * names; a project only adds patterns. A project or user `holds` entry named
+ * like a machine resource adds `run` patterns to it instead.
+ */
 export function mergeConfig(user: Config, project: Config): Config {
-  return {
-    holds: { ...user.holds, ...project.holds },
-    machines: project.machines.length ? project.machines : user.machines,
+  const machine: Record<string, MachineResource> = {}
+  for (const [r, b] of Object.entries(BUILTIN_MACHINE)) machine[r] = { ...b }
+  for (const [r, u] of Object.entries(user.machine ?? {})) {
+    machine[r] = { shared: u.shared ?? machine[r]?.shared ?? false, run: u.run, start: u.start, stop: u.stop }
   }
+  for (const [r, p] of Object.entries(project.machine ?? {})) {
+    const base = machine[r]
+    machine[r] = base
+      ? { ...base, run: union(base.run, p.run), start: union(base.start, p.start), stop: union(base.stop, p.stop) }
+      : { shared: p.shared ?? false, run: p.run, start: p.start, stop: p.stop }
+  }
+  const holds: Record<string, string[]> = {}
+  for (const [r, patterns] of Object.entries({ ...user.holds, ...project.holds })) {
+    const m = machine[r.toLowerCase()]
+    if (m) machine[r.toLowerCase()] = { ...m, run: union(m.run, patterns) }
+    else holds[r] = patterns
+  }
+  return { holds, machines: project.machines.length ? project.machines : user.machines, machine }
+}
+
+export const isMachineResource = (config: Config, resource: string) => resource in config.machine
+export const isShared = (config: Config, resource: string) => config.machine[resource]?.shared === true
+
+export type MachineMatch = { take: { resource: string; pattern: string; how: 'command' | 'started' }[]; stop: string[] }
+
+/**
+ * Machine resources a command takes or frees. A stop pattern wins over a start
+ * or run pattern of the same resource; a start pattern over a run pattern.
+ */
+export function matchMachine(command: string, config: Config): MachineMatch {
+  const c = command.toLowerCase()
+  const found = (patterns: readonly string[]) => patterns.find(p => c.includes(p.toLowerCase()))
+  const out: MachineMatch = { take: [], stop: [] }
+  for (const [resource, m] of Object.entries(config.machine)) {
+    if (found(m.stop)) { out.stop.push(resource); continue }
+    const started = found(m.start)
+    if (started) { out.take.push({ resource, pattern: started, how: 'started' }); continue }
+    const ran = found(m.run)
+    if (ran) out.take.push({ resource, pattern: ran, how: 'command' })
+  }
+  return out
 }
 
 /** Resources whose patterns appear in the command, case-insensitively. */
@@ -214,6 +338,54 @@ export function parseRun(text: string): Run | null {
   }
 }
 
+export function parseMachineCard(text: string): MachineCard | null {
+  try {
+    const c = JSON.parse(text) as Partial<MachineCard>
+    if (typeof c?.sessionId !== 'string' || typeof c.name !== 'string') return null
+    return {
+      roster: typeof c.roster === 'number' ? c.roster : CARD_VERSION,
+      sessionId: c.sessionId,
+      configDir: typeof c.configDir === 'string' ? c.configDir : '',
+      name: c.name,
+      root: typeof c.root === 'string' ? c.root : '',
+      updatedAt: typeof c.updatedAt === 'string' ? c.updatedAt : '',
+      ...(typeof c.pid === 'string' ? { pid: c.pid } : {}),
+      holds: Array.isArray(c.holds) ? c.holds.filter(h => typeof h?.resource === 'string' && typeof h.since === 'string') : [],
+      waiting: Array.isArray(c.waiting) ? c.waiting.filter(w => typeof w?.resource === 'string' && typeof w.since === 'string') : [],
+    }
+  } catch {
+    return null
+  }
+}
+
+/** A resource's run history, newest last; unreadable entries dropped. */
+export function parseMachineRuns(text: string | undefined): MachineRun[] {
+  try {
+    const raw = JSON.parse(text ?? '') as { runs?: unknown }
+    return Array.isArray(raw?.runs)
+      ? (raw.runs as MachineRun[]).filter(r => typeof r?.startedAt === 'string' && typeof r.endedAt === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+/** `/roster free` records: resource → when the person freed it. */
+export function parseFreed(text: string | undefined): Record<string, string> {
+  try {
+    const raw = JSON.parse(text ?? '') as Record<string, unknown>
+    const out: Record<string, string> = {}
+    for (const [r, at] of Object.entries(raw ?? {})) if (RESOURCE.test(r) && typeof at === 'string') out[r] = at
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function addMachineRun(runs: readonly MachineRun[], run: MachineRun): MachineRun[] {
+  return [...runs, run].slice(-MAX_MACHINE_RUNS)
+}
+
 export function parseRegistryEntry(text: string): RegistryEntry | null {
   try {
     const r = JSON.parse(text) as Record<string, unknown>
@@ -248,7 +420,7 @@ export const DEAD_DELETE_MS = 10 * 60_000
  * (a session that just started or was just cleared); without it, the card's
  * own heartbeat does.
  */
-export function isCardLive(card: Card, liveIds: ReadonlySet<string> | null, now: number): boolean {
+export function isCardLive(card: Pick<Card, 'sessionId' | 'updatedAt'>, liveIds: ReadonlySet<string> | null, now: number): boolean {
   const age = now - (Date.parse(card.updatedAt) || 0)
   if (liveIds) return liveIds.has(card.sessionId) || age < LIVE_GRACE_MS
   return age < HEARTBEAT_STALE_MS
@@ -259,12 +431,12 @@ export function isCardLive(card: Card, liveIds: ReadonlySet<string> | null, now:
  * from the same Claude folder. Another OS user's sessions are not in our list,
  * so their cards go by heartbeat instead of looking dead.
  */
-export function listFor(card: Card, configDir: string, liveIds: ReadonlySet<string> | null, isWin: boolean): ReadonlySet<string> | null {
+export function listFor(card: Pick<Card, 'configDir'>, configDir: string, liveIds: ReadonlySet<string> | null, isWin: boolean): ReadonlySet<string> | null {
   return card.configDir && pathKey(card.configDir, isWin) === pathKey(configDir, isWin) ? liveIds : null
 }
 
 /** Whether a dead card may be deleted now. */
-export function isCardRemovable(card: Card | null, mtimeMs: number, liveIds: ReadonlySet<string> | null, now: number): boolean {
+export function isCardRemovable(card: Pick<Card, 'sessionId' | 'updatedAt'> | null, mtimeMs: number, liveIds: ReadonlySet<string> | null, now: number): boolean {
   if (card === null) return now - mtimeMs > LIVE_GRACE_MS
   if (isCardLive(card, liveIds, now)) return false
   return liveIds !== null || now - (Date.parse(card.updatedAt) || 0) > DEAD_DELETE_MS
@@ -313,6 +485,7 @@ export const TOOL_NAMES = {
   hold: 'mcp__roster__hold',
   release: 'mcp__roster__release',
   update: 'mcp__roster__update',
+  wait: 'mcp__roster__wait',
 }
 
 /** How an agent reaches another machine through its desk; one line. */
@@ -433,6 +606,233 @@ export function holdWarning(resource: string, holders: readonly Peer[], now: num
   return mode === 'pause'
     ? `${head} Nothing ran. Wait for it (you get a note when it is free), ask the holder, or run the same command again to go ahead anyway.`
     : `${head} This ran alongside it.`
+}
+
+// ---------- machine ----------
+
+/** "90s", "20m", "3h", "1h30m", or a number of minutes; null when unreadable or not above zero. */
+export function parseDuration(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.round(value * 60_000) : null
+  if (typeof value !== 'string') return null
+  const t = value.trim().toLowerCase().replace(/\s+/g, '')
+  if (/^\d+(\.\d+)?$/.test(t)) return parseDuration(Number(t))
+  const parts = [...t.matchAll(/(\d+(?:\.\d+)?)([hms])/g)]
+  if (!parts.length || parts.map(p => p[0]).join('') !== t) return null
+  const unit = { h: 3_600_000, m: 60_000, s: 1000 } as const
+  const ms = parts.reduce((sum, p) => sum + Number(p[1]) * unit[p[2] as keyof typeof unit], 0)
+  return ms > 0 ? Math.round(ms) : null
+}
+
+/**
+ * The longest of the last few good runs of the same pattern, or null with none.
+ * One pattern covers short and long jobs alike (a quick check, a three-hour
+ * render), so the estimate errs long: too short calls a busy hold stale and
+ * tells others it is nearly free.
+ */
+export function estimate(runs: readonly MachineRun[], pattern: string | undefined): number | null {
+  if (!pattern) return null
+  const lengths = runs
+    .filter(r => r.pattern === pattern && r.ok !== false)
+    .slice(-ESTIMATE_RUNS)
+    .map(r => (Date.parse(r.endedAt) || 0) - (Date.parse(r.startedAt) || 0))
+    .filter(ms => ms > 0)
+  return lengths.length ? Math.max(...lengths) : null
+}
+
+/** Past its estimate by a quarter of it (at least STALE_GRACE_MS), or an hour old with none. */
+export function isPossiblyStale(h: Hold, now: number): boolean {
+  const held = now - (Date.parse(h.since) || now)
+  return h.expectMs ? held > h.expectMs + Math.max(STALE_GRACE_MS, h.expectMs / 4) : held > NO_ESTIMATE_STALE_MS
+}
+
+export const folderName = (root: string) => normPath(root).split('/').filter(Boolean).at(-1) ?? root
+
+/** Whether `/roster free` cleared this hold: the person freed its resource after it was taken. */
+export function isFreed(h: Hold, freed: Readonly<Record<string, string>>): boolean {
+  const at = freed[h.resource]
+  return at !== undefined && (Date.parse(h.since) || 0) <= (Date.parse(at) || 0)
+}
+
+/** A card's holds that `/roster free` has not cleared. */
+export const standingHolds = (card: MachineCard, freed: Readonly<Record<string, string>>): Hold[] =>
+  card.holds.filter(h => !isFreed(h, freed))
+
+export type MachineHolder = { sessionId: string; name: string; root: string; hold: Hold }
+
+export function machineHolders(peers: readonly MachinePeer[], resource: string, freed: Readonly<Record<string, string>>): MachineHolder[] {
+  const out: MachineHolder[] = []
+  for (const p of peers) {
+    const h = standingHolds(p.card, freed).find(x => x.resource === resource)
+    if (h) out.push({ sessionId: p.sessionId, name: p.name, root: p.card.root, hold: h })
+  }
+  return out
+}
+
+/**
+ * Whether a wait still counts in line: until its owner has seen the resource
+ * free for FIRST_CLAIM_MS, and not when it was made before the person freed it.
+ */
+export const claimStands = (w: Wait, now: number, freedAt?: string) =>
+  (!w.freeSeenAt || now - (Date.parse(w.freeSeenAt) || 0) < FIRST_CLAIM_MS) &&
+  (freedAt === undefined || (Date.parse(w.since) || 0) > (Date.parse(freedAt) || 0))
+
+/** The peer ahead of `mine` in line for a resource, or null when nobody is. */
+export function aheadInLine(
+  peers: readonly MachinePeer[], resource: string, mine: Wait | undefined, now: number, freedAt?: string,
+): { name: string; wait: Wait } | null {
+  const myAt = mine ? Date.parse(mine.since) || 0 : Infinity
+  let first: { name: string; wait: Wait } | null = null
+  for (const p of peers) {
+    const w = p.card.waiting.find(x => x.resource === resource)
+    if (!w || !claimStands(w, now, freedAt)) continue
+    const at = Date.parse(w.since) || 0
+    if (at < myAt && (!first || at < (Date.parse(first.wait.since) || 0))) first = { name: p.name, wait: w }
+  }
+  return first
+}
+
+/** `gpu held by comfy-pc in comfy-studio for 40m (qgraphs2.py), expects ~3h; past its estimate, possibly stale` */
+export function machineHoldText(h: MachineHolder, now: number): string {
+  const what = h.hold.how === 'manual' ? h.hold.note : h.hold.command
+  const expects = h.hold.expectMs ? `, expects ~${age(h.hold.expectMs)}` : ''
+  const stale = isPossiblyStale(h.hold, now)
+    ? h.hold.expectMs ? '; past its estimate, possibly stale' : '; no estimate and held a long time, possibly stale'
+    : ''
+  return `${h.hold.resource} held by ${h.name} in ${folderName(h.root)} for ${since(h.hold.since, now)}${what ? ` (${what})` : ''}${expects}${stale}`
+}
+
+/** What is left of a hold's estimate, or null without one or past it. */
+const remainingMs = (h: Hold, now: number) => (h.expectMs ? h.expectMs - (now - (Date.parse(h.since) || now)) : null)
+
+/** Why a command or hold on a one-at-a-time machine resource did not go ahead, and what to do. */
+export function machineBlock(
+  resource: string, holders: readonly MachineHolder[], now: number,
+  middle = `Nothing ran: ${resource} is one at a time on this machine. You are in line, and roster messages you when it is free; then run this again.`,
+): string {
+  const lines = [`roster: ${holders.map(h => machineHoldText(h, now)).join('; ')}.`, middle]
+  const stale = holders.filter(h => isPossiblyStale(h.hold, now))
+  if (stale.length) {
+    lines.push(`Ask ${stale.map(h => h.name).join(', ')} (SendMessage) whether ${stale.length === 1 ? 'it' : 'they'} still need${stale.length === 1 ? 's' : ''} ${resource}.`)
+  } else {
+    const left = Math.max(...holders.map(h => remainingMs(h.hold, now) ?? Infinity))
+    const waitHere = `call ${TOOL_NAMES.wait} with resource "${resource}" to wait here.`
+    lines.push(left <= 0
+      ? `It is due to be free about now: ${waitHere}`
+      : left <= WAIT_DEFAULT_MIN * 60_000
+        ? `It should be free in about ${age(left)}: ${waitHere}`
+        : `Meanwhile do other work or end your turn; ${TOOL_NAMES.wait} waits here instead, up to ${WAIT_MAX_MIN} minutes.`)
+  }
+  return lines.join(' ')
+}
+
+export function queueBlock(resource: string, ahead: { name: string; wait: Wait }, now: number): string {
+  return `roster: ${resource} is free, but ${ahead.name} is first in line for it (waiting ${since(ahead.wait.since, now)}). Nothing ran. You are in line after them, and roster messages you when it is free; then run this again.`
+}
+
+/** A one-at-a-time resource another session claimed a moment ago, before its card showed it. */
+export function lockBlock(resource: string, name: string): string {
+  return `roster: ${resource} was just taken by ${name}. Nothing ran: ${resource} is one at a time on this machine. You are in line, and roster messages you when it is free; then run this again.`
+}
+
+/**
+ * The claim on a one-at-a-time resource, in `roster/locks/<resource>.json`:
+ * created only where absent, so two sessions never both hold it.
+ */
+export type Lock = { sessionId: string; name: string; since: string }
+
+export function parseLock(text: string | undefined): Lock | null {
+  try {
+    const l = JSON.parse(text ?? '') as Partial<Lock>
+    return typeof l?.sessionId === 'string' && typeof l.since === 'string'
+      ? { sessionId: l.sessionId, name: typeof l.name === 'string' ? l.name : l.sessionId.slice(0, 8), since: l.since }
+      : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a claim can be taken over: the person freed the resource after it
+ * was made, or its owner is gone by two signs: missing from the session list
+ * (when it can be read), and with no machine card written in the last few
+ * minutes; never within the grace a new claim gets before its card is written.
+ * An unreadable claim past the grace is stale too.
+ */
+export function isLockStale(
+  lock: Lock | null, mtimeMs: number, liveIds: ReadonlySet<string> | null, freshCards: ReadonlySet<string>,
+  freedAt: string | undefined, now: number,
+): boolean {
+  if (!lock) return now - mtimeMs > LIVE_GRACE_MS
+  const at = Date.parse(lock.since) || 0
+  if (freedAt !== undefined && at <= (Date.parse(freedAt) || 0)) return true
+  if (now - at < LIVE_GRACE_MS) return false
+  return !liveIds?.has(lock.sessionId) && !freshCards.has(lock.sessionId)
+}
+
+export function sharedNote(holders: readonly MachineHolder[], now: number): string {
+  return `roster: also in use on this machine: ${holders.map(h => machineHoldText(h, now)).join('; ')}. It is shared, so this ran alongside.`
+}
+
+export function overdueNudge(h: Hold, now: number): string {
+  const how = h.expectMs ? `past your ~${age(h.expectMs)} estimate` : 'with no estimate'
+  return `roster: you have held ${h.resource} for ${since(h.since, now)}, ${how}, and agents in other folders may be waiting. Release it with ${TOOL_NAMES.release} if you are done, or call ${TOOL_NAMES.hold} on it again with a new expect.`
+}
+
+export type WakeReason = 'released' | 'ended' | 'freed' | 'passed'
+
+/** The message that wakes the first in line, the only one woken: the next is woken if this one lets its turn pass. */
+export function wakeText(resource: string, by: string, why: WakeReason): string {
+  const how = { released: `${by} released it`, ended: `${by}'s session ended`, freed: `the person freed it from ${by}`, passed: `${by} let its turn pass` }[why]
+  return `roster: ${resource} is free now (${how}). You are first in line: run your command again within ${age(FIRST_CLAIM_MS)}, or the next in line gets it.`
+}
+
+/** The start note's machine lines: none unless something is held or awaited, so an idle machine costs nothing. */
+export function renderMachineNote(
+  config: Config,
+  peers: readonly MachinePeer[],
+  mine: { holds: readonly Hold[]; waiting: readonly Wait[] },
+  freed: Readonly<Record<string, string>>,
+  now: number,
+): string[] {
+  const one = (r: string) => !isShared(config, r)
+  const held = peers.flatMap(p => standingHolds(p.card, freed).filter(h => one(h.resource)).map(hold => ({ sessionId: p.sessionId, name: p.name, root: p.card.root, hold })))
+  const waiting = peers.flatMap(p => p.card.waiting.filter(w => claimStands(w, now, freed[w.resource])).map(w => ({ name: p.name, w })))
+  const myHolds = mine.holds.filter(h => one(h.resource))
+  if (!held.length && !waiting.length && !myHolds.length && !mine.waiting.length) return []
+  const lines = [`This machine, across all folders (${Object.keys(config.machine).filter(one).join(', ')} one at a time; commands that use them hold them on their own):`]
+  for (const h of held.slice(0, 3)) lines.push('- ' + machineHoldText(h, now))
+  if (held.length > 3) lines.push(`- and ${held.length - 3} more (see the board)`)
+  for (const h of myHolds) lines.push(`- you hold ${h.resource} for ${since(h.since, now)}`)
+  const queued = waiting.map(x => `${x.name} for ${x.w.resource}`).concat(mine.waiting.map(w => `you for ${w.resource}`))
+  if (queued.length) lines.push(`- in line: ${queued.join(', ')}`)
+  return lines
+}
+
+/** The board's machine section. */
+export function renderMachineBoard(
+  me: { name: string; root: string; holds: readonly Hold[]; waiting: readonly Wait[] },
+  peers: readonly MachinePeer[],
+  runs: readonly MachineRun[],
+  freed: Readonly<Record<string, string>>,
+  now: number,
+): string[] {
+  const held: MachineHolder[] = [
+    ...me.holds.map(hold => ({ sessionId: '', name: `${me.name} (you)`, root: me.root, hold })),
+    ...peers.flatMap(p => standingHolds(p.card, freed).map(hold => ({ sessionId: p.sessionId, name: p.name, root: p.card.root, hold }))),
+  ]
+  const waits = [
+    ...me.waiting.map(w => ({ name: `${me.name} (you)`, w })),
+    ...peers.flatMap(p => p.card.waiting.map(w => ({ name: p.name, w }))),
+  ].sort((a, b) => (Date.parse(a.w.since) || 0) - (Date.parse(b.w.since) || 0))
+  if (!held.length && !waits.length && !runs.length) return []
+  const out = ['this machine:']
+  for (const h of held) out.push('- ' + machineHoldText(h, now))
+  for (const { name, w } of waits) out.push(`- ${name} in line for ${w.resource} for ${since(w.since, now)}`)
+  for (const r of runs) {
+    const result = r.ok === null ? '' : r.ok ? ', ok' : ', failed'
+    out.push(`- last ${r.resource}: ${r.by} in ${folderName(r.root)}${r.pattern ? ` (${r.pattern})` : ''}, ${age((Date.parse(r.endedAt) || 0) - (Date.parse(r.startedAt) || 0))}, ended ${age(now - (Date.parse(r.endedAt) || now))} ago${result}`)
+  }
+  return out
 }
 
 export function shorten(text: string, max = 120): string {

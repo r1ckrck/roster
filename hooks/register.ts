@@ -1,16 +1,22 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
-  CARD_VERSION, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES,
-  capNotes, diffNotices, drainNotices, holdWarning, isCardLive, isCardRemovable, isDirty, isInside, listFor,
-  matchHolds, mergeConfig, normPath, parseCard, parseConfig, parseGitStatus, parseRegistryEntry,
-  parseRun, pathKey, relPath, renderBoard, renderStartNote, shorten, snapshot,
+  CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, capNotes, claimStands, diffNotices, drainNotices, estimate, holdWarning,
+  isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
+  lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard,
+  parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
+  parseRun, pathKey, queueBlock, relPath, renderBoard, renderMachineBoard, renderMachineNote, renderStartNote, sharedNote,
+  shorten, snapshot, wakeText,
 } from './core.ts'
-import type { Card, Config, Hold, Peer, Ready, RegistryEntry, Run, Snapshot } from './core.ts'
+import type {
+  Card, Config, Hold, Lock, MachineCard, MachinePeer, MachineRun, Peer, Ready, RegistryEntry, Run, Snapshot, Wait, WakeReason,
+} from './core.ts'
 
 type $ = EngineInterface
 
 const TICK_MS = 30_000
 const PAUSE_REPEAT_MS = 10 * 60_000
+const WAIT_POLL_MS = 5_000
 
 type State = {
   isWin: boolean
@@ -34,10 +40,35 @@ type State = {
   config: Config
   peers: Peer[]
   snap: Snapshot | null
+  /** Notices about peers; the board and the start note replace them. */
   queue: string[]
+  /** Notices about this session's own holds; kept until the agent reads them. */
+  personal: string[]
   warnedShared: Set<string>
   paused: Map<string, number>
   tick: { cancel: () => void } | null
+  // This machine, every folder: `<Claude folder>/roster/`.
+  machineDir: string
+  machineRunsDir: string
+  lockDir: string
+  freedPath: string
+  mholds: Hold[]
+  waiting: Wait[]
+  mpeers: MachinePeer[]
+  freed: Record<string, string>
+  liveIds: ReadonlySet<string> | null
+  /** Sessions whose machine card was written in the last few minutes, whatever the session list says. */
+  freshCards: Set<string>
+  /** Claims this session made on one-at-a-time resources: resource → the claim file's version. */
+  locks: Map<string, number>
+  /** This session's earlier ids (before a /clear): a claim moving to the new id is still ours. */
+  priorIds: Set<string>
+  /** Commands of this session running now, per machine resource: the hold ends with the last. */
+  running: Map<string, number>
+  pid: string | undefined
+  ticking: boolean
+  machineWritten: boolean
+  nudged: Set<string>
 }
 
 let S: State | null = null
@@ -51,6 +82,13 @@ async function readText($: $, path: string): Promise<string | undefined> {
 
 async function deleteFile($: $, s: State, path: string): Promise<void> {
   try {
+    await $.fs.remove(path)
+    return
+  } catch (err) {
+    if (/ENOENT/.test(String(err))) return
+  }
+  // Where the engine refuses the removal, a command still can.
+  try {
     if (s.isWin) {
       // The path rides an environment variable: no quoting survives `&` and spaces otherwise.
       await $.process.run(
@@ -61,6 +99,39 @@ async function deleteFile($: $, s: State, path: string): Promise<void> {
       await $.process.run(['rm', '-f', path])
     }
   } catch { /* a peer cleans up what is left */ }
+}
+
+/** Messages a session; never throws, as an engine without `session.send` would. */
+async function send($: $, sessionId: string, text: string): Promise<boolean> {
+  try {
+    return (await $.session.send({ to: { sessionId }, text })).isDelivered
+  } catch {
+    return false
+  }
+}
+
+/** Removes a file only while it is the version just read: true for the one session whose removal landed. */
+async function removeOnce($: $, s: State, path: string): Promise<boolean> {
+  try {
+    const { version } = await $.fs.stat(path)
+    if (version !== undefined) return (await $.fs.remove(path, { ifVersion: version })).isDeleted
+  } catch (err) {
+    if (/ENOENT/.test(String(err))) return false // another session removed it first
+  }
+  await deleteFile($, s, path)
+  return !(await $.fs.exists(path).catch(() => true))
+}
+
+/** Writes beside the file, then moves it in, so a reader never finds it half written. */
+async function writeWhole($: $, s: State, path: string, text: string): Promise<void> {
+  const tmp = `${path}.tmp`
+  try {
+    await $.fs.write(tmp, text)
+    await $.fs.rename(tmp, path)
+    return
+  } catch { /* a host where the move fails (a file held open on Windows): write in place */ }
+  await $.fs.write(path, text)
+  await deleteFile($, s, tmp)
 }
 
 /** The engine's own list of running sessions, or null when it cannot be read. */
@@ -128,16 +199,46 @@ function cardOf(s: State, now: number): Card {
   }
 }
 
+function machineCardOf(s: State, now: number): MachineCard {
+  return {
+    roster: CARD_VERSION, sessionId: s.sessionId, configDir: s.configDir, name: s.name, root: s.root, updatedAt: iso(now),
+    ...(s.pid ? { pid: s.pid } : {}), holds: s.mholds, waiting: s.waiting,
+  }
+}
+
+const machineCardPath = (s: State, id: string) => `${s.machineDir}/${id}.json`
+
+/** The machine card exists only while this session holds or waits for a machine resource. */
+async function writeMachineNow($: $, s: State, now: number): Promise<void> {
+  if (s.mholds.length || s.waiting.length) {
+    await writeWhole($, s, machineCardPath(s, s.sessionId), JSON.stringify(machineCardOf(s, now), null, 2) + '\n')
+    s.machineWritten = true
+  } else if (s.machineWritten) {
+    s.machineWritten = false
+    await deleteFile($, s, machineCardPath(s, s.sessionId))
+  }
+}
+
 async function writeCardNow($: $, s: State): Promise<void> {
   const id = await $.session.id()
-  if (id !== s.sessionId) {
-    // A /clear goes on under a new session id: the old card goes with it.
-    const old = `${s.liveDir}/${s.sessionId}.json`
+  const oldId = id !== s.sessionId ? s.sessionId : null
+  const hadMachine = s.machineWritten
+  if (oldId) {
+    // A /clear goes on under a new session id: the claims move to it, and the new cards are written before the old go.
+    s.priorIds.add(s.sessionId)
     s.sessionId = id
+    s.machineWritten = false
+    await moveLocks($, s)
+  }
+  const now = await $.clock.now()
+  await writeWhole($, s, `${s.liveDir}/${s.sessionId}.json`, JSON.stringify(cardOf(s, now), null, 2) + '\n')
+  await writeMachineNow($, s, now)
+  if (oldId) {
+    const old = `${s.liveDir}/${oldId}.json`
     await $.fs.write(old, '')
     await deleteFile($, s, old)
+    if (hadMachine) await deleteFile($, s, machineCardPath(s, oldId))
   }
-  await $.fs.write(`${s.liveDir}/${s.sessionId}.json`, JSON.stringify(cardOf(s, await $.clock.now()), null, 2) + '\n')
 }
 
 /** Card writes run one at a time, in order. */
@@ -146,13 +247,81 @@ function persist($: $, s: State): Promise<void> {
   return writing
 }
 
-/** Rereads the session list and every card; queues notices when asked. */
+// ---------- claims on one-at-a-time machine resources ----------
+
+const lockPath = (s: State, resource: string) => `${s.lockDir}/${resource}.json`
+const lockBody = (s: State, now: number) => JSON.stringify({ sessionId: s.sessionId, name: s.name, since: iso(now) })
+
+/**
+ * Claims a one-at-a-time resource: the claim file is created only where absent,
+ * which the engine makes atomic across the sessions sharing this Claude folder,
+ * so two sessions never both hold it. A claim whose owner is gone is taken over.
+ * Resolves null when claimed, else who holds the claim.
+ */
+async function claimLock($: $, s: State, resource: string): Promise<Lock | null> {
+  const path = lockPath(s, resource)
+  const unknown = (now: number): Lock => ({ sessionId: '', name: 'another session', since: iso(now) })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const now = await $.clock.now()
+    const made = await $.fs.write(path, lockBody(s, now), { ifVersion: 0 })
+    if (!made) { s.locks.set(resource, -1); return null } // an engine without conditional writes
+    if (made.isSet) { s.locks.set(resource, made.version); return null }
+    const stat = await $.fs.stat(path).catch(() => null)
+    if (!stat) continue
+    const owner = parseLock(await readText($, path))
+    if (owner?.sessionId === s.sessionId) { s.locks.set(resource, stat.version ?? -1); return null }
+    if (!isLockStale(owner, stat.mtimeMs, s.liveIds, s.freshCards, s.freed[resource], now)) return owner ?? unknown(now)
+    const isGone = stat.version === undefined
+      ? await $.fs.remove(path).then(() => true, () => false)
+      : (await $.fs.remove(path, { ifVersion: stat.version }).catch(() => null))?.isDeleted === true
+    if (!isGone) return owner ?? unknown(now)
+  }
+  return unknown(await $.clock.now())
+}
+
+/** Another live session's claim on a resource, if any. */
+async function otherClaim($: $, s: State, resource: string): Promise<Lock | null> {
+  const path = lockPath(s, resource)
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (!stat) return null
+  const owner = parseLock(await readText($, path))
+  if (owner?.sessionId === s.sessionId) return null
+  return isLockStale(owner, stat.mtimeMs, s.liveIds, s.freshCards, s.freed[resource], await $.clock.now()) ? null : owner
+}
+
+async function releaseLock($: $, s: State, resource: string): Promise<void> {
+  const version = s.locks.get(resource)
+  if (version === undefined) return
+  s.locks.delete(resource)
+  try {
+    if (version < 0) await $.fs.remove(lockPath(s, resource))
+    else await $.fs.remove(lockPath(s, resource), { ifVersion: version })
+  } catch { /* gone already, or taken over */ }
+}
+
+/** After a /clear: each claim is rewritten under the new session id, while it is still ours. */
+async function moveLocks($: $, s: State): Promise<void> {
+  const now = await $.clock.now()
+  for (const [resource, version] of [...s.locks]) {
+    try {
+      if (version < 0) { await $.fs.write(lockPath(s, resource), lockBody(s, now)); continue }
+      const r = await $.fs.write(lockPath(s, resource), lockBody(s, now), { ifVersion: version })
+      if (r.isSet) s.locks.set(resource, r.version)
+      else s.locks.delete(resource)
+    } catch { s.locks.delete(resource) }
+  }
+}
+
+// ---------- refresh ----------
+
+/** Rereads the session list, every card in the project and every machine card; queues notices when asked. */
 async function refresh($: $, s: State, notify: boolean): Promise<void> {
   const now = await $.clock.now()
   const registry = await readRegistry($, s)
   const own = registry?.find(r => r.sessionId === s.sessionId)
   // The list is trusted only when it knows this session: its format is the engine's, not ours.
   const liveIds = own ? new Set(registry!.map(r => r.sessionId)) : null
+  s.liveIds = liveIds
   if (own) {
     s.name = own.name
     s.status = own.status
@@ -187,7 +356,114 @@ async function refresh($: $, s: State, notify: boolean): Promise<void> {
   const next = snapshot(s.peers)
   if (s.snap && notify) s.queue.push(...diffNotices(s.snap, next))
   s.snap = next
+
+  await refreshMachine($, s, liveIds, byId, now)
 }
+
+async function refreshMachine(
+  $: $, s: State, liveIds: ReadonlySet<string> | null, byId: ReadonlyMap<string, RegistryEntry>, now: number,
+): Promise<void> {
+  s.freed = parseFreed(await readText($, s.freedPath))
+  const mpeers: MachinePeer[] = []
+  const dead: MachineCard[] = []
+  const fresh = new Set<string>()
+  let entries: Awaited<ReturnType<$['fs']['list']>> = []
+  try { entries = await $.fs.list(s.machineDir) } catch { entries = [] }
+  for (const e of entries) {
+    if (e.kind !== 'file' || !e.name.endsWith('.json')) continue
+    if (e.name.slice(0, -5) === s.sessionId) continue
+    const path = `${s.machineDir}/${e.name}`
+    const text = await readText($, path)
+    const card = text === undefined ? null : parseMachineCard(text)
+    if (card && now - (Date.parse(card.updatedAt) || 0) < HEARTBEAT_STALE_MS) fresh.add(card.sessionId)
+    const ids = card ? listFor(card, s.configDir, liveIds, s.isWin) : liveIds
+    if (card && isCardLive(card, ids, now)) {
+      mpeers.push({ sessionId: card.sessionId, name: byId.get(card.sessionId)?.name ?? card.name, card })
+    } else if (isCardRemovable(card, e.mtimeMs, ids, now)) {
+      // Only the session whose removal lands tells the line, so it hears once.
+      if ((await removeOnce($, s, path)) && card) dead.push(card)
+    }
+  }
+  s.mpeers = mpeers.sort((a, b) => a.name.localeCompare(b.name))
+  s.freshCards = fresh
+
+  await reconcileHolds($, s)
+
+  // A crashed session held or was first in line for these: the next in line hears. When that is
+  // this session, it found the crash on its own timer, likely idle, and nobody else will tell it.
+  for (const card of dead) {
+    for (const resource of new Set([...card.holds, ...card.waiting].map(x => x.resource))) {
+      if (!s.waiting.some(w => w.resource === resource)) await wakeWaiters($, s, resource, card.name, 'ended')
+      // In line too: the pass below tells this session if it is first.
+    }
+  }
+
+  // First in line with the resource free: the claim runs for FIRST_CLAIM_MS, then passes to the next, who is told.
+  // A release may have told nobody (a race, a send that failed): whoever finds itself first tells itself, once.
+  const lapsed: string[] = []
+  for (const w of s.waiting) {
+    const isFirst = !machineHolders(s.mpeers, w.resource, s.freed).length && !aheadInLine(s.mpeers, w.resource, w, now, s.freed[w.resource])
+    if (!isFirst) { delete w.freeSeenAt; delete w.wokenAt; continue }
+    if (w.freeSeenAt === undefined) {
+      w.freeSeenAt = iso(now)
+      if (!w.wokenAt) {
+        w.wokenAt = iso(now)
+        await send($, s.sessionId, wakeText(w.resource, 'its holder', 'released'))
+      }
+    } else if (now - (Date.parse(w.freeSeenAt) || 0) >= FIRST_CLAIM_MS) {
+      lapsed.push(w.resource)
+    }
+  }
+  if (lapsed.length) {
+    s.waiting = s.waiting.filter(w => !lapsed.includes(w.resource))
+    for (const r of lapsed) s.personal.push(`roster: you let your turn for ${r} pass and left the line; run your command again to rejoin it.`)
+    await persist($, s)
+    for (const resource of lapsed) await wakeWaiters($, s, resource, s.name, 'passed')
+  }
+}
+
+/**
+ * Drops this session's machine holds that are no longer its own: a one-at-a-time
+ * hold whose claim is gone or another's (the person freed it, or a reloaded
+ * module's command ended), a shared one the person freed.
+ */
+async function reconcileHolds($: $, s: State): Promise<void> {
+  for (const h of [...s.mholds]) {
+    const freed = isFreed(h, s.freed)
+    if (!isShared(s.config, h.resource)) {
+      const path = lockPath(s, h.resource)
+      const stat = await $.fs.stat(path).catch(() => null)
+      const owner = stat ? parseLock(await readText($, path)) : null
+      const isMine = owner !== null && (owner.sessionId === s.sessionId || s.priorIds.has(owner.sessionId))
+      if (stat && isMine && !freed) {
+        s.locks.set(h.resource, stat.version ?? -1)
+        continue
+      }
+      s.locks.delete(h.resource)
+    } else if (!freed) {
+      continue
+    }
+    await releaseMachineHold($, s, h.resource, false, freed)
+    if (freed) s.personal.push(`roster: the person freed ${h.resource} from you (/roster free); hold it again if you still need it.`)
+  }
+}
+
+/**
+ * Messages the first in line for a resource that has just come free: a message
+ * is what wakes a session waiting idle. Only the first, so nobody else spends a
+ * turn on it; if the first lets its turn pass, the next is told then.
+ */
+async function wakeWaiters($: $, s: State, resource: string, by: string, why: WakeReason): Promise<void> {
+  if (isShared(s.config, resource) || machineHolders(s.mpeers, resource, s.freed).length) return
+  const now = await $.clock.now()
+  const first = s.mpeers
+    .map(p => ({ sessionId: p.sessionId, wait: p.card.waiting.find(w => w.resource === resource) }))
+    .filter((x): x is { sessionId: string; wait: Wait } => x.wait !== undefined && claimStands(x.wait, now, s.freed[resource]))
+    .sort((a, b) => (Date.parse(a.wait.since) || 0) - (Date.parse(b.wait.since) || 0))[0]
+  if (first) await send($, first.sessionId, wakeText(resource, by, why))
+}
+
+// ---------- holds ----------
 
 async function writeRun($: $, s: State, hold: Hold, ok: boolean | null): Promise<void> {
   const run: Run = {
@@ -231,15 +507,80 @@ async function releaseHold($: $, s: State, resource: string, ok: boolean | null,
   return true
 }
 
+const machineRunsPath = (s: State, resource: string) => `${s.machineRunsDir}/${resource}.json`
+
+/** Takes a machine resource. Its expected length is the one given, else learned from past runs of the same pattern. */
+async function takeMachineHold(
+  $: $, s: State, resource: string, how: Hold['how'], text: string | undefined, pattern?: string, expectMs?: number,
+): Promise<void> {
+  const learned = expectMs ?? estimate(parseMachineRuns(await readText($, machineRunsPath(s, resource))), pattern)
+  s.waiting = s.waiting.filter(w => w.resource !== resource)
+  // Two of this session's commands can start together and both get here: one hold is enough.
+  if (s.mholds.some(h => h.resource === resource)) return
+  s.mholds.push({
+    resource,
+    since: iso(await $.clock.now()),
+    how,
+    ...(how === 'manual' ? (text ? { note: shorten(text) } : {}) : { command: shorten(text ?? '') }),
+    files: [],
+    filesTotal: 0,
+    ...(pattern ? { pattern } : {}),
+    ...(learned ? { expectMs: learned } : {}),
+  })
+}
+
+/**
+ * Records a machine run. `ok` false marks one that says nothing about how long
+ * the job takes (freed by the person, cut by a session's end, a failed start):
+ * estimates skip it.
+ */
+async function recordMachineRun($: $, s: State, hold: Hold, ok: boolean | null): Promise<void> {
+  const run: MachineRun = {
+    resource: hold.resource, ...(hold.pattern ? { pattern: hold.pattern } : {}), by: s.name, root: s.root,
+    startedAt: hold.since, endedAt: iso(await $.clock.now()), ok,
+  }
+  const path = machineRunsPath(s, hold.resource)
+  try {
+    await $.fs.write(path, JSON.stringify({ runs: addMachineRun(parseMachineRuns(await readText($, path)), run) }, null, 2) + '\n')
+  } catch { /* the history only feeds estimates and the board */ }
+}
+
+/** Frees a machine hold and its claim, and records the run when asked. */
+async function releaseMachineHold($: $, s: State, resource: string, ok: boolean | null, record: boolean): Promise<Hold | null> {
+  const i = s.mholds.findIndex(h => h.resource === resource)
+  const hold = s.mholds[i]
+  if (!hold) return null
+  s.mholds.splice(i, 1)
+  for (const key of [...s.nudged]) if (key.startsWith(`${resource}@`)) s.nudged.delete(key)
+  await releaseLock($, s, resource)
+  if (record) await recordMachineRun($, s, hold, ok)
+  return hold
+}
+
+/** Drains this session's own notices and the peers' notices into at most a few lines. */
+const drainAll = (s: State) => drainNotices([...s.personal.splice(0), ...s.queue.splice(0)])
+
 /** A tool result with this session's queued notices (and any lines of its own) after it. */
 function withNotes<R extends ToolCallResult>(s: State, r: R, extra: string[] = []): R {
   if (r.deny !== undefined) return r
-  const queued = drainNotices(s.queue)
+  const queued = drainAll(s)
   const lines = [...extra, ...(queued ? [queued] : [])]
   return lines.length ? { ...r, context: [...(r.context ?? []), lines.join('\n')] } : r
 }
 
 const holdersOf = (s: State, resource: string) => s.peers.filter(p => p.card?.holds.some(h => h.resource === resource))
+
+async function lastMachineRuns($: $, s: State): Promise<MachineRun[]> {
+  const out: MachineRun[] = []
+  try {
+    for (const e of await $.fs.list(s.machineRunsDir)) {
+      if (e.kind !== 'file' || !e.name.endsWith('.json')) continue
+      const last = parseMachineRuns(await readText($, `${s.machineRunsDir}/${e.name}`)).at(-1)
+      if (last) out.push(last)
+    }
+  } catch { /* no runs yet */ }
+  return out.sort((a, b) => a.resource.localeCompare(b.resource))
+}
 
 async function board($: $, s: State): Promise<string> {
   await refresh($, s, false)
@@ -254,15 +595,124 @@ async function board($: $, s: State): Promise<string> {
   } catch { /* no runs yet */ }
   runs.sort((a, b) => a.resource.localeCompare(b.resource))
   const now = await $.clock.now()
-  return renderBoard({ card: cardOf(s, now), liveDir: s.liveDir }, s.peers, runs, now)
+  const machine = renderMachineBoard(
+    { name: s.name, root: s.root, holds: s.mholds, waiting: s.waiting }, s.mpeers, await lastMachineRuns($, s), s.freed, now,
+  )
+  return [renderBoard({ card: cardOf(s, now), liveDir: s.liveDir }, s.peers, runs, now), ...machine].join('\n')
 }
 
-async function answerTool($: $, s: State, tool: string, input: Record<string, unknown>): Promise<string> {
+/** What stops this session taking a one-at-a-time resource: a holder, someone ahead in line, or a fresh claim. */
+async function machineBlocker($: $, s: State, resource: string, now: number): Promise<string | null> {
+  const holders = machineHolders(s.mpeers, resource, s.freed)
+  if (holders.length) return machineBlock(resource, holders, now)
+  const ahead = aheadInLine(s.mpeers, resource, s.waiting.find(w => w.resource === resource), now, s.freed[resource])
+  if (ahead) return queueBlock(resource, ahead, now)
+  const claim = await otherClaim($, s, resource)
+  return claim ? lockBlock(resource, claim.name) : null
+}
+
+function joinLine(s: State, resource: string, now: number): void {
+  if (!s.waiting.some(w => w.resource === resource)) s.waiting.push({ resource, since: iso(now) })
+}
+
+async function answerMachineHold($: $, s: State, resource: string, input: Record<string, unknown>): Promise<string> {
+  const expect = parseDuration(input.expect)
+  const now = await $.clock.now()
+  const mine = s.mholds.find(h => h.resource === resource)
+  if (mine) {
+    if (!expect) return `roster: you already hold ${resource}.`
+    // A new expect counts from now: "3h" means about three more hours.
+    mine.expectMs = now - (Date.parse(mine.since) || now) + expect
+    for (const key of [...s.nudged]) if (key.startsWith(`${resource}@`)) s.nudged.delete(key)
+    await persist($, s)
+    return `roster: you hold ${resource}, now expected for about ${shorten(String(input.expect))} more.`
+  }
+  await refresh($, s, false)
+  const note = typeof input.note === 'string' ? input.note : undefined
+  if (isShared(s.config, resource)) {
+    const others = machineHolders(s.mpeers, resource, s.freed)
+    await takeMachineHold($, s, resource, 'manual', note, undefined, expect ?? undefined)
+    await persist($, s)
+    return `roster: you hold ${resource} on this machine (shared: others may use it too).${others.length ? ' ' + sharedNote(others, now).replace(' It is shared, so this ran alongside.', '') : ''} Release it with ${TOOL_NAMES.release} when done.`
+  }
+  let blocker = await machineBlocker($, s, resource, now)
+  if (!blocker) {
+    const owner = await claimLock($, s, resource)
+    if (owner) blocker = lockBlock(resource, owner.name)
+  }
+  if (blocker) {
+    joinLine(s, resource, now)
+    await persist($, s)
+    return blocker.replace('Nothing ran', `You do not hold ${resource}`)
+  }
+  await takeMachineHold($, s, resource, 'manual', note, undefined, expect ?? undefined)
+  await persist($, s)
+  return `roster: you hold ${resource} on this machine; agents in every folder see it, and their commands that use it wait.${expect ? '' : ' Give expect (e.g. "3h") on a long job, so others know when to look again.'} Release it with ${TOOL_NAMES.release} when done.`
+}
+
+/** Waits here until a one-at-a-time resource is free and this session is first in line. */
+async function answerWait($: $, s: State, input: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+  const resource = typeof input.resource === 'string' ? input.resource.trim().toLowerCase() : ''
+  if (!isMachineResource(s.config, resource) || isShared(s.config, resource)) {
+    const one = Object.keys(s.config.machine).filter(r => !isShared(s.config, r))
+    return `roster: wait is for a one-at-a-time machine resource (${one.join(', ')}).`
+  }
+  if (s.mholds.some(h => h.resource === resource)) return `roster: you hold ${resource} already.`
+  const minutes = Math.min(WAIT_MAX_MIN, Math.max(1, Math.round(Number(input.minutes) || WAIT_DEFAULT_MIN)))
+  const start = await $.clock.now()
+  joinLine(s, resource, start)
+  await persist($, s)
+  const stillInLine = `You stay in line, and roster messages you when it is free.`
+  for (;;) {
+    await refresh($, s, true)
+    const now = await $.clock.now()
+    joinLine(s, resource, now)
+    const blocker = await machineBlocker($, s, resource, now)
+    if (!blocker) {
+      await persist($, s)
+      return `roster: ${resource} is free and yours: run your command now (it takes ${resource} as it runs).`
+    }
+    if (now - start >= minutes * 60_000) {
+      await persist($, s)
+      const holders = machineHolders(s.mpeers, resource, s.freed)
+      return holders.length
+        ? machineBlock(resource, holders, now, `Still not free after ${minutes} minutes. ${stillInLine}`)
+        : `${blocker.split(' Nothing ran')[0]} Still not yours after ${minutes} minutes. ${stillInLine}`
+    }
+    try {
+      await $.clock.sleep(WAIT_POLL_MS, { signal })
+    } catch {
+      return `roster: stopped waiting for ${resource}. ${stillInLine}`
+    }
+  }
+}
+
+async function answerTool($: $, s: State, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<string> {
   if (tool === TOOL_NAMES.board) return board($, s)
+  if (tool === TOOL_NAMES.wait) return answerWait($, s, input, signal)
 
   if (tool === TOOL_NAMES.hold || tool === TOOL_NAMES.release) {
-    const resource = typeof input.resource === 'string' ? input.resource.trim() : ''
-    if (!RESOURCE.test(resource)) return 'roster: name the resource with letters, digits, ".", "_" or "-" (up to 40), for example "build" or "deploy".'
+    const named = typeof input.resource === 'string' ? input.resource.trim() : ''
+    if (!RESOURCE.test(named)) return 'roster: name the resource with letters, digits, ".", "_" or "-" (up to 40), for example "build" or "deploy".'
+    const resource = isMachineResource(s.config, named.toLowerCase()) ? named.toLowerCase() : named
+    if (isMachineResource(s.config, resource)) {
+      if (tool === TOOL_NAMES.hold) return answerMachineHold($, s, resource, input)
+      const held = s.mholds.find(h => h.resource === resource)
+      // A hold released long past its estimate was likely forgotten: its length says nothing about the job.
+      const released = await releaseMachineHold($, s, resource, held && isPossiblyStale(held, await $.clock.now()) ? false : null, true)
+      if (!released) {
+        if (!s.waiting.some(w => w.resource === resource)) return `roster: you do not hold ${resource}.`
+        s.waiting = s.waiting.filter(w => w.resource !== resource)
+        await persist($, s)
+        await refresh($, s, true)
+        await wakeWaiters($, s, resource, s.name, 'passed')
+        return `roster: you left the line for ${resource}.`
+      }
+      await persist($, s)
+      await refresh($, s, true)
+      await wakeWaiters($, s, resource, s.name, 'released')
+      return `roster: released ${resource}. Agents in every folder see it is free, and the first in line was told.`
+    }
     if (tool === TOOL_NAMES.release) {
       const released = await releaseHold($, s, resource, null, true)
       if (released) await persist($, s)
@@ -298,27 +748,60 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
   return `roster: no tool named ${tool}.`
 }
 
+/** `/roster free <resource>`: the person clears every current hold on a machine resource. */
+async function freeMachineResource($: $, s: State, resource: string): Promise<string> {
+  resource = resource.toLowerCase()
+  if (!isMachineResource(s.config, resource)) {
+    return `roster: ${resource || '(none)'} is not a machine resource. Machine resources: ${Object.keys(s.config.machine).join(', ')}.`
+  }
+  await refresh($, s, false)
+  const holders = machineHolders(s.mpeers, resource, s.freed).map(h => h.name)
+  if (s.mholds.some(h => h.resource === resource)) holders.push(`${s.name} (this session)`)
+  const now = await $.clock.now()
+  try {
+    await $.fs.write(s.freedPath, JSON.stringify({ ...s.freed, [resource]: iso(now) }, null, 2) + '\n')
+  } catch (err) {
+    return `roster: could not record the free (${String(err)}); nothing changed.`
+  }
+  s.freed = { ...s.freed, [resource]: iso(now) }
+  // Only a claim made before the free: one taken a moment after it stands.
+  const stat = await $.fs.stat(lockPath(s, resource)).catch(() => null)
+  const claim = stat ? parseLock(await readText($, lockPath(s, resource))) : null
+  if (stat && (!claim || (Date.parse(claim.since) || 0) <= now)) {
+    await (stat.version === undefined ? $.fs.remove(lockPath(s, resource)) : $.fs.remove(lockPath(s, resource), { ifVersion: stat.version })).catch(() => {})
+  }
+  s.locks.delete(resource)
+  await releaseMachineHold($, s, resource, false, true)
+  await persist($, s)
+  await refresh($, s, true)
+  await wakeWaiters($, s, resource, holders[0] ?? 'nobody', 'freed')
+  return holders.length
+    ? `roster: freed ${resource} from ${holders.join(', ')}. They are told on their next step; the first in line was messaged.`
+    : `roster: nobody held ${resource}.`
+}
+
 const TOOLS = [
   {
     name: 'board',
-    description: 'Shows every agent working in this project right now: status, when its human last typed, ready or work in progress, changed files not yet committed, shared resources it holds, its notes, and the last run of each shared resource. Read this before asking a peer.',
+    description: 'Shows every agent working in this project right now: status, when its human last typed, ready or work in progress, changed files not yet committed, shared resources it holds, its notes, and the last run of each shared resource. Also what is held on this machine across all folders (gpu and the like), who is in line, and the last run of each. Read this before asking a peer.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'hold',
-    description: 'Marks a shared resource (a build, a deploy, a dev server, a test run, a running app) as yours so peers see it before they use it. Commands listed in roster.json hold their resource on their own while they run; use this for the rest. Release it when done.',
+    description: 'Marks a shared resource as yours so others see it before they use it: in this project (a build, a deploy, a dev server, a running app), or on the whole machine (gpu, which is one at a time across every folder; ram and cpu, which are shared). Commands listed in roster.json hold their resource on their own while they run; use this for the rest, such as a render queue you feed over hours. Release it when done.',
     inputSchema: {
       type: 'object',
       properties: {
-        resource: { type: 'string', description: 'Short name, e.g. "build" or "deploy".' },
+        resource: { type: 'string', description: 'Short name, e.g. "build", "deploy" or "gpu".' },
         note: { type: 'string', description: 'Optional: what you are doing with it, one line.' },
+        expect: { type: 'string', description: 'Machine resources: how long you expect to need it, e.g. "20m" or "3h". Others see it, and a hold well past it shows as possibly stale. Call hold again to update it.' },
       },
       required: ['resource'],
     },
   },
   {
     name: 'release',
-    description: 'Frees a shared resource you hold, and records the run so peers can see who last ran it and what went in.',
+    description: 'Frees a resource you hold, and records the run so others can see who last ran it. For a machine resource, the first agent in line for it is messaged. On a machine resource you only wait for, it takes you out of the line.',
     inputSchema: {
       type: 'object',
       properties: { resource: { type: 'string', description: 'The resource you hold.' } },
@@ -334,6 +817,18 @@ const TOOLS = [
         ready: { type: 'string', enum: ['ready', 'wip', 'clear'], description: 'ready: fine to ship as it stands; wip: not yet; clear: say neither.' },
         notes: { type: 'array', items: { type: 'string' }, description: 'The full list of notes; [] clears them.' },
       },
+    },
+  },
+  {
+    name: 'wait',
+    description: `Waits here until a one-at-a-time machine resource (such as gpu) is free and you are first in line, then returns so you can run your command. Puts you in line if you are not. Returns early, still in line, after the given minutes (default ${WAIT_DEFAULT_MIN}, at most ${WAIT_MAX_MIN}); roster then messages you when it is free.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        resource: { type: 'string', description: 'The resource, e.g. "gpu".' },
+        minutes: { type: 'number', description: `How long to wait here at most (default ${WAIT_DEFAULT_MIN}, at most ${WAIT_MAX_MIN}).` },
+      },
+      required: ['resource'],
     },
   },
 ]
@@ -358,10 +853,16 @@ async function start($: $, cwd: string): Promise<State> {
     isWin, configDir, cwd: normPath(cwd), root, gitTop, isGit, liveDir, runsDir: `${liveDir}/runs`,
     sessionId, name: sessionId.slice(0, 8), status: 'unknown', startedAt: await $.clock.now(),
     humanAt: null, ready: null, notes: [], edited: [], changed: [], holds: [],
-    config: { holds: {}, machines: [] }, peers: [], snap: null, queue: [], warnedShared: new Set(), paused: new Map(), tick: null,
+    config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
+    warnedShared: new Set(), paused: new Map(), tick: null,
+    machineDir: `${configDir}/roster/machine`, machineRunsDir: `${configDir}/roster/runs`, lockDir: `${configDir}/roster/locks`,
+    freedPath: `${configDir}/roster/freed.json`,
+    mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
+    running: new Map(), pid: (await $.process.hookEnv().catch(() => ({} as Record<string, string>))).CLAUDE_PID, ticking: false,
+    machineWritten: false, nudged: new Set(),
   }
 
-  // A reload of the module keeps the card: pick up where it was.
+  // A reload of the module keeps the cards: pick up where it was.
   const prior = parseCard((await readText($, `${liveDir}/${sessionId}.json`)) ?? '')
   if (prior) {
     s.startedAt = Date.parse(prior.startedAt) || s.startedAt
@@ -372,8 +873,26 @@ async function start($: $, cwd: string): Promise<State> {
     // A command's hold belonged to the module that ran it; that run's end is not coming back.
     s.holds = prior.holds.filter(h => h.how !== 'command')
   }
+  const priorMachine = parseMachineCard((await readText($, machineCardPath(s, sessionId))) ?? '')
+  if (priorMachine) {
+    s.machineWritten = true
+    s.waiting = priorMachine.waiting
+    // A reload keeps the process and its running jobs; a resumed session is a new process, whose old jobs are gone.
+    const isSameProcess = !priorMachine.pid || !s.pid || priorMachine.pid === s.pid
+    if (isSameProcess) s.mholds = priorMachine.holds
+    else {
+      for (const h of priorMachine.holds) {
+        const stat = await $.fs.stat(lockPath(s, h.resource)).catch(() => null)
+        const owner = stat ? parseLock(await readText($, lockPath(s, h.resource))) : null
+        if (stat?.version !== undefined && owner?.sessionId === sessionId) await $.fs.remove(lockPath(s, h.resource), { ifVersion: stat.version }).catch(() => {})
+      }
+    }
+  }
 
   s.config = await readConfig($, s)
+  // A one-at-a-time hold is kept through a reload while its claim stands: the old module's command
+  // may still run, and frees the claim when it ends, which reconcileHolds then sees.
+  s.mholds = s.mholds.filter(h => h.how !== 'command' || !isShared(s.config, h.resource))
   await refresh($, s, false)
   await refreshChanged($, s)
   await persist($, s)
@@ -395,11 +914,37 @@ async function checkIgnored($: $, s: State): Promise<void> {
 }
 
 async function tick($: $, s: State): Promise<void> {
-  if (S !== s) return
-  s.config = await readConfig($, s)
-  await refresh($, s, true)
-  await refreshChanged($, s)
-  await persist($, s)
+  if (S !== s || s.ticking) return
+  s.ticking = true
+  try {
+    s.config = await readConfig($, s)
+    await refresh($, s, true)
+    await refreshChanged($, s)
+    // A one-at-a-time hold well past its estimate: its holder is told once, as a message, since it is likely idle.
+    const now = await $.clock.now()
+    for (const h of s.mholds) {
+      const key = `${h.resource}@${h.since}`
+      if (isShared(s.config, h.resource) || s.nudged.has(key) || !isPossiblyStale(h, now)) continue
+      s.nudged.add(key)
+      if (!(await send($, s.sessionId, overdueNudge(h, now)))) s.personal.push(overdueNudge(h, now))
+    }
+    await persist($, s)
+  } finally {
+    s.ticking = false
+  }
+}
+
+/** The machine cards as they stand, read fast: the exit's short bound has no time for the session list. */
+async function readMachinePeersQuick($: $, s: State, now: number): Promise<MachinePeer[]> {
+  const out: MachinePeer[] = []
+  try {
+    for (const e of await $.fs.list(s.machineDir)) {
+      if (e.kind !== 'file' || !e.name.endsWith('.json') || e.name.slice(0, -5) === s.sessionId) continue
+      const card = parseMachineCard((await readText($, `${s.machineDir}/${e.name}`)) ?? '')
+      if (card && now - (Date.parse(card.updatedAt) || 0) < HEARTBEAT_STALE_MS) out.push({ sessionId: card.sessionId, name: card.name, card })
+    }
+  } catch { /* nobody to tell */ }
+  return out
 }
 
 export const register: Register = (on, options) => {
@@ -412,7 +957,7 @@ export const register: Register = (on, options) => {
       const s = await start($, e.cwd)
       S = s
       for (const t of TOOLS) await $.tool.register(t)
-      await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what they hold.' })
+      await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free gpu" frees a machine resource.' })
       s.tick = $.clock.every(TICK_MS, () => { void tick($, s).catch(() => {}) })
       await checkIgnored($, s)
     } catch (err) {
@@ -428,7 +973,11 @@ export const register: Register = (on, options) => {
     if (!s) return r
     await refresh($, s, false)
     s.queue.length = 0
-    const note = renderStartNote({ name: s.name, liveDir: s.liveDir }, s.peers, await $.clock.now(), s.config.machines)
+    const now = await $.clock.now()
+    const note = [
+      renderStartNote({ name: s.name, liveDir: s.liveDir }, s.peers, now, s.config.machines),
+      ...renderMachineNote(s.config, s.mpeers, { holds: s.mholds, waiting: s.waiting }, s.freed, now),
+    ].join('\n')
     return { ...r, blocks: [...r.blocks, { name: 'roster', text: note }] }
   }).catch(($, e, next) => next(e))
 
@@ -439,13 +988,30 @@ export const register: Register = (on, options) => {
       s.humanAt = await $.clock.now()
       void persist($, s)
     }
-    const queued = drainNotices(s.queue)
+    const queued = drainAll(s)
     return next(queued ? { ...e, context: [...(e.context ?? []), queued] } : e)
   }).catch(($, e, next) => next(e))
 
-  on('command.run', { command: 'roster' }, async $ => {
+  on('session.receive', async ($, e, next) => {
     const s = S
-    return { text: s ? await board($, s) : 'roster is off in this session: it could not start (the debug log says why).' }
+    const free = /^roster: (\S+) is free now /.exec(e.text)
+    if (s && free) {
+      const w = s.waiting.find(x => x.resource === free[1])
+      if (w) w.wokenAt = iso(await $.clock.now())
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'roster' }, async ($, e) => {
+    const s = S
+    if (!s) return { text: 'roster is off in this session: it could not start (the debug log says why).' }
+    const [verb, resource] = e.args.trim().split(/\s+/)
+    try {
+      if (verb === 'free') return { text: await freeMachineResource($, s, resource ?? '') }
+      return { text: await board($, s) }
+    } catch (err) {
+      return { text: `roster: that failed (${String(err)}).` }
+    }
   })
 
   on('tool.call', async ($, e, next) => {
@@ -453,7 +1019,7 @@ export const register: Register = (on, options) => {
     if (!s) return next(e)
 
     if (e.tool.startsWith('mcp__roster__')) {
-      return { result: await answerTool($, s, e.tool, e as unknown as Record<string, unknown>) }
+      return { result: await answerTool($, s, e.tool, e as unknown as Record<string, unknown>, next.signal) }
     }
 
     if (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit') {
@@ -481,7 +1047,8 @@ export const register: Register = (on, options) => {
       const command = e.command
       const touchesGit = /\bgit\b/.test(command)
       const resources = matchHolds(command, s.config)
-      if (!resources.length) {
+      const machine = matchMachine(command, s.config)
+      if (!resources.length && !machine.take.length && !machine.stop.length) {
         const r = await next(e)
         if (touchesGit) { await refreshChanged($, s); void persist($, s) }
         return withNotes(s, r)
@@ -490,13 +1057,40 @@ export const register: Register = (on, options) => {
       await refresh($, s, true)
       const now = await $.clock.now()
       const warnings: string[] = []
+
+      // Machine resources first: a one-at-a-time one in use elsewhere stops the command, with no going ahead anyway.
+      const takes = machine.take.filter(t => !s.mholds.some(h => h.resource === t.resource))
+      // Already held here (a second subagent's command, a batch under its own server): it runs, and the hold lasts until the last ends.
+      const joined = machine.take.filter(t => t.how === 'command' && !takes.includes(t)).map(t => t.resource)
+      const claimed: string[] = []
+      for (const t of takes) {
+        if (isShared(s.config, t.resource)) {
+          const others = machineHolders(s.mpeers, t.resource, s.freed)
+          if (others.length) warnings.push(sharedNote(others, now))
+          continue
+        }
+        let blocker = await machineBlocker($, s, t.resource, now)
+        if (!blocker) {
+          const owner = await claimLock($, s, t.resource)
+          if (owner) blocker = lockBlock(t.resource, owner.name)
+          else claimed.push(t.resource)
+        }
+        if (!blocker) continue
+        for (const r of claimed) await releaseLock($, s, r)
+        joinLine(s, t.resource, now)
+        await persist($, s)
+        const queued = drainAll(s)
+        return { deny: [blocker, ...(queued ? [queued] : [])].join('\n') }
+      }
+
       for (const resource of resources) {
         const holders = holdersOf(s, resource)
         if (!holders.length) continue
         const pausedAt = s.paused.get(resource)
         if (mode === 'pause' && !(pausedAt !== undefined && now - pausedAt < PAUSE_REPEAT_MS)) {
           s.paused.set(resource, now)
-          const queued = drainNotices(s.queue)
+          for (const r of claimed) await releaseLock($, s, r)
+          const queued = drainAll(s)
           return { deny: [holdWarning(resource, holders, now, 'pause'), ...(queued ? [queued] : [])].join('\n') }
         }
         warnings.push(holdWarning(resource, holders, now, 'warn'))
@@ -509,6 +1103,11 @@ export const register: Register = (on, options) => {
         await takeHold($, s, resource, isBackground ? 'background' : 'command', command)
         acquired.push(resource)
       }
+      for (const t of takes) {
+        await takeMachineHold($, s, t.resource, t.how === 'started' ? 'started' : isBackground ? 'background' : 'command', command, t.pattern)
+      }
+      const counted = isBackground ? [] : [...takes.filter(t => t.how === 'command').map(t => t.resource), ...joined]
+      for (const r of counted) s.running.set(r, (s.running.get(r) ?? 0) + 1)
       await persist($, s)
 
       let ok: boolean | null = null
@@ -518,17 +1117,40 @@ export const register: Register = (on, options) => {
         ran = r.deny === undefined
         ok = ran ? !r.isError : null
         if (isBackground && ran) {
-          for (const resource of acquired) {
+          for (const resource of [...acquired, ...takes.filter(t => t.how === 'command').map(t => t.resource)]) {
             warnings.push(`roster: you hold ${resource} while this runs in the background. Call ${TOOL_NAMES.release} with resource "${resource}" when it finishes.`)
           }
+        }
+        for (const t of takes) {
+          if (ran && ok && t.how === 'started') warnings.push(`roster: you hold ${t.resource} on this machine until its stop command runs, or you call ${TOOL_NAMES.release}.`)
         }
         return withNotes(s, r, warnings)
       } finally {
         if (!isBackground || !ran) {
           for (const resource of acquired) await releaseHold($, s, resource, ok, ran)
         }
+        const freed: string[] = []
+        for (const r of counted) s.running.set(r, (s.running.get(r) ?? 1) - 1)
+        // A run hold ends with the last of this session's commands on it; a start hold waits for its stop, unless the start failed or never ran.
+        for (const r of counted) {
+          const h = s.mholds.find(x => x.resource === r)
+          if (!h || h.how !== 'command' || (s.running.get(r) ?? 0) > 0) continue
+          s.running.delete(r)
+          if (await releaseMachineHold($, s, r, ok, ran)) freed.push(r)
+        }
+        for (const t of takes) {
+          const ends = t.how === 'started' ? !(ran && ok) : isBackground && !ran
+          if (ends && (await releaseMachineHold($, s, t.resource, t.how === 'started' ? false : ok, ran))) freed.push(t.resource)
+        }
+        // A stop that errors usually found the process gone already: the hold ends either way.
+        if (ran) {
+          for (const resource of machine.stop) if (await releaseMachineHold($, s, resource, true, true)) freed.push(resource)
+        }
         await refreshChanged($, s)
         await persist($, s)
+        // Reread who is in line: a long command may have outlasted the read at its start.
+        if (freed.length) await refresh($, s, true)
+        for (const resource of freed) await wakeWaiters($, s, resource, s.name, 'released')
       }
     }
 
@@ -540,11 +1162,24 @@ export const register: Register = (on, options) => {
     if (s && e.reason !== 'clear') {
       S = null
       s.tick?.cancel()
+      // The machine first, and the wake before any file work: the exit's bound is short, and an idle waiter hears no other way.
+      const ended = s.mholds.splice(0)
+      const left = s.waiting.splice(0).map(w => w.resource)
+      for (const h of ended) await releaseLock($, s, h.resource)
+      // The card goes before the wake, so whoever is woken finds the resource free.
+      if (s.machineWritten) await deleteFile($, s, machineCardPath(s, s.sessionId))
+      const resources = new Set([...ended.map(h => h.resource), ...left])
+      if (resources.size) {
+        s.mpeers = await readMachinePeersQuick($, s, await $.clock.now())
+        for (const r of resources) await wakeWaiters($, s, r, s.name, 'ended').catch(() => {})
+      }
       for (const h of [...s.holds]) await releaseHold($, s, h.resource, null, true)
       const own = `${s.liveDir}/${s.sessionId}.json`
       await writing
       try { await $.fs.write(own, '') } catch { /* peers clean up */ }
       await deleteFile($, s, own)
+      // Cut short by the session's end, these say nothing about how long the job takes.
+      for (const h of ended) await recordMachineRun($, s, h, false)
     }
     return next(e)
   })
