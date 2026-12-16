@@ -204,7 +204,7 @@ function parseMachineEntry(v: unknown): MachineResource | null {
 export function parseConfig(text: string | undefined): Config {
   const holds: Record<string, string[]> = {}
   const machines: Machine[] = []
-  const machine: Record<string, MachineResource> = {}
+  const machine: Record<string, MachineResource> = Object.create(null)
   if (!text) return { holds, machines, machine }
   let raw: unknown
   try { raw = JSON.parse(text) } catch { return { holds, machines, machine } }
@@ -250,28 +250,30 @@ const union = (a: readonly string[], b: readonly string[]) => [...new Set([...a,
  * like a machine resource adds `run` patterns to it instead.
  */
 export function mergeConfig(user: Config, project: Config): Config {
-  const machine: Record<string, MachineResource> = {}
+  // No prototype: a resource named "constructor" is just a name.
+  const machine: Record<string, MachineResource> = Object.create(null)
   for (const [r, b] of Object.entries(BUILTIN_MACHINE)) machine[r] = { ...b }
+  const own = (r: string) => (Object.hasOwn(machine, r) ? machine[r] : undefined)
   for (const [r, u] of Object.entries(user.machine ?? {})) {
-    machine[r] = { shared: u.shared ?? machine[r]?.shared ?? false, run: u.run, start: u.start, stop: u.stop }
+    machine[r] = { shared: u.shared ?? own(r)?.shared ?? false, run: u.run, start: u.start, stop: u.stop }
   }
   for (const [r, p] of Object.entries(project.machine ?? {})) {
-    const base = machine[r]
+    const base = own(r)
     machine[r] = base
       ? { ...base, run: union(base.run, p.run), start: union(base.start, p.start), stop: union(base.stop, p.stop) }
       : { shared: p.shared ?? false, run: p.run, start: p.start, stop: p.stop }
   }
   const holds: Record<string, string[]> = {}
   for (const [r, patterns] of Object.entries({ ...user.holds, ...project.holds })) {
-    const m = machine[r.toLowerCase()]
+    const m = own(r.toLowerCase())
     if (m) machine[r.toLowerCase()] = { ...m, run: union(m.run, patterns) }
     else holds[r] = patterns
   }
   return { holds, machines: project.machines.length ? project.machines : user.machines, machine }
 }
 
-export const isMachineResource = (config: Config, resource: string) => resource in config.machine
-export const isShared = (config: Config, resource: string) => config.machine[resource]?.shared === true
+export const isMachineResource = (config: Config, resource: string) => Object.hasOwn(config.machine, resource)
+export const isShared = (config: Config, resource: string) => isMachineResource(config, resource) && config.machine[resource]!.shared === true
 
 export type MachineMatch = { take: { resource: string; pattern: string; how: 'command' | 'started' }[]; stop: string[] }
 
@@ -668,6 +670,9 @@ export function machineHolders(peers: readonly MachinePeer[], resource: string, 
   return out
 }
 
+/** A card its session rewrote in the last few minutes: one whose roster has stopped no longer holds a place in line. */
+export const isCardFresh = (card: { updatedAt: string }, now: number) => now - (Date.parse(card.updatedAt) || 0) < HEARTBEAT_STALE_MS
+
 /**
  * Whether a wait still counts in line: until its owner has seen the resource
  * free for FIRST_CLAIM_MS, and not when it was made before the person freed it.
@@ -684,7 +689,7 @@ export function aheadInLine(
   let first: { name: string; wait: Wait } | null = null
   for (const p of peers) {
     const w = p.card.waiting.find(x => x.resource === resource)
-    if (!w || !claimStands(w, now, freedAt)) continue
+    if (!w || !claimStands(w, now, freedAt) || !isCardFresh(p.card, now)) continue
     const at = Date.parse(w.since) || 0
     if (at < myAt && (!first || at < (Date.parse(first.wait.since) || 0))) first = { name: p.name, wait: w }
   }
@@ -783,7 +788,7 @@ export type WakeReason = 'released' | 'ended' | 'freed' | 'passed'
 /** The message that wakes the first in line, the only one woken: the next is woken if this one lets its turn pass. */
 export function wakeText(resource: string, by: string, why: WakeReason): string {
   const how = { released: `${by} released it`, ended: `${by}'s session ended`, freed: `the person freed it from ${by}`, passed: `${by} let its turn pass` }[why]
-  return `roster: ${resource} is free now (${how}). You are first in line: run your command again within ${age(FIRST_CLAIM_MS)}, or the next in line gets it.`
+  return `roster: ${resource} is free now (${how}). You are first in line: if you have not run your command yet, run it within ${age(FIRST_CLAIM_MS)}, or the next in line gets it.`
 }
 
 /** The start note's machine lines: none unless something is held or awaited, so an idle machine costs nothing. */

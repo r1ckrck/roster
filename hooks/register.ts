@@ -1,7 +1,7 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
-  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, capNotes, claimStands, diffNotices, drainNotices, estimate, holdWarning,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, capNotes, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
@@ -315,7 +315,7 @@ async function moveLocks($: $, s: State): Promise<void> {
 // ---------- refresh ----------
 
 /** Rereads the session list, every card in the project and every machine card; queues notices when asked. */
-async function refresh($: $, s: State, notify: boolean): Promise<void> {
+async function refresh($: $, s: State, notify: boolean, fromTick = false): Promise<void> {
   const now = await $.clock.now()
   const registry = await readRegistry($, s)
   const own = registry?.find(r => r.sessionId === s.sessionId)
@@ -357,11 +357,11 @@ async function refresh($: $, s: State, notify: boolean): Promise<void> {
   if (s.snap && notify) s.queue.push(...diffNotices(s.snap, next))
   s.snap = next
 
-  await refreshMachine($, s, liveIds, byId, now)
+  await refreshMachine($, s, liveIds, byId, now, fromTick)
 }
 
 async function refreshMachine(
-  $: $, s: State, liveIds: ReadonlySet<string> | null, byId: ReadonlyMap<string, RegistryEntry>, now: number,
+  $: $, s: State, liveIds: ReadonlySet<string> | null, byId: ReadonlyMap<string, RegistryEntry>, now: number, fromTick: boolean,
 ): Promise<void> {
   s.freed = parseFreed(await readText($, s.freedPath))
   const mpeers: MachinePeer[] = []
@@ -404,15 +404,13 @@ async function refreshMachine(
   for (const w of s.waiting) {
     const isFirst = !machineHolders(s.mpeers, w.resource, s.freed).length && !aheadInLine(s.mpeers, w.resource, w, now, s.freed[w.resource])
     if (!isFirst) { delete w.freeSeenAt; delete w.wokenAt; continue }
-    if (w.freeSeenAt === undefined) {
-      w.freeSeenAt = iso(now)
-      if (!w.wokenAt) {
-        w.wokenAt = iso(now)
-        await send($, s.sessionId, wakeText(w.resource, 'its holder', 'released'))
-      }
-    } else if (now - (Date.parse(w.freeSeenAt) || 0) >= FIRST_CLAIM_MS) {
-      lapsed.push(w.resource)
+    // Only the timer: a refresh inside a tool call means the agent is active and is told there.
+    if (!w.wokenAt && fromTick) {
+      w.wokenAt = iso(now)
+      await send($, s.sessionId, wakeText(w.resource, 'its holder', 'released'))
     }
+    if (w.freeSeenAt === undefined) w.freeSeenAt = iso(now)
+    else if (now - (Date.parse(w.freeSeenAt) || 0) >= FIRST_CLAIM_MS) lapsed.push(w.resource)
   }
   if (lapsed.length) {
     s.waiting = s.waiting.filter(w => !lapsed.includes(w.resource))
@@ -459,6 +457,7 @@ async function wakeWaiters($: $, s: State, resource: string, by: string, why: Wa
   const first = s.mpeers
     .map(p => ({ sessionId: p.sessionId, wait: p.card.waiting.find(w => w.resource === resource) }))
     .filter((x): x is { sessionId: string; wait: Wait } => x.wait !== undefined && claimStands(x.wait, now, s.freed[resource]))
+    .filter(x => isCardFresh(s.mpeers.find(p => p.sessionId === x.sessionId)!.card, now))
     .sort((a, b) => (Date.parse(a.wait.since) || 0) - (Date.parse(b.wait.since) || 0))[0]
   if (first) await send($, first.sessionId, wakeText(resource, by, why))
 }
@@ -661,6 +660,9 @@ async function answerWait($: $, s: State, input: Record<string, unknown>, signal
   const minutes = Math.min(WAIT_MAX_MIN, Math.max(1, Math.round(Number(input.minutes) || WAIT_DEFAULT_MIN)))
   const start = await $.clock.now()
   joinLine(s, resource, start)
+  // Waiting here, the agent hears the answer from this tool: no message to itself.
+  const mine = s.waiting.find(w => w.resource === resource)
+  if (mine) mine.wokenAt ??= iso(start)
   await persist($, s)
   const stillInLine = `You stay in line, and roster messages you when it is free.`
   for (;;) {
@@ -918,7 +920,7 @@ async function tick($: $, s: State): Promise<void> {
   s.ticking = true
   try {
     s.config = await readConfig($, s)
-    await refresh($, s, true)
+    await refresh($, s, true, true)
     await refreshChanged($, s)
     // A one-at-a-time hold well past its estimate: its holder is told once, as a message, since it is likely idle.
     const now = await $.clock.now()
@@ -1071,9 +1073,11 @@ export const register: Register = (on, options) => {
         }
         let blocker = await machineBlocker($, s, t.resource, now)
         if (!blocker) {
+          // A claim this session already had (another of its commands) is not this call's to give back.
+          const hadClaim = s.locks.has(t.resource)
           const owner = await claimLock($, s, t.resource)
           if (owner) blocker = lockBlock(t.resource, owner.name)
-          else claimed.push(t.resource)
+          else if (!hadClaim) claimed.push(t.resource)
         }
         if (!blocker) continue
         for (const r of claimed) await releaseLock($, s, r)
@@ -1096,7 +1100,14 @@ export const register: Register = (on, options) => {
         warnings.push(holdWarning(resource, holders, now, 'warn'))
       }
 
-      const isBackground = e.run_in_background === true
+      let isBackground = e.run_in_background === true
+      if (isBackground) {
+        // A background job beside this session's own running command on the resource: the hold must outlast both.
+        for (const r of joined) {
+          const h = s.mholds.find(x => x.resource === r)
+          if (h?.how === 'command') { h.how = 'background'; warnings.push(`roster: you hold ${r} while your background job runs. Call ${TOOL_NAMES.release} with resource "${r}" when it finishes.`) }
+        }
+      }
       const acquired: string[] = []
       for (const resource of resources) {
         if (s.holds.some(h => h.resource === resource)) continue
@@ -1116,8 +1127,17 @@ export const register: Register = (on, options) => {
         const r = await next(e)
         ran = r.deny === undefined
         ok = ran ? !r.isError : null
+        // Past its timeout, or by Ctrl+B, the engine moves a running command to the background: it is still running.
+        const taskId = (r.result as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId
+        if (ran && !isBackground && typeof taskId === 'string') {
+          isBackground = true
+          for (const h of [...s.holds, ...s.mholds]) {
+            if (h.how === 'command' && (acquired.includes(h.resource) || counted.includes(h.resource))) h.how = 'background'
+          }
+          for (const rs of counted) s.running.delete(rs)
+        }
         if (isBackground && ran) {
-          for (const resource of [...acquired, ...takes.filter(t => t.how === 'command').map(t => t.resource)]) {
+          for (const resource of [...acquired, ...takes.filter(t => t.how === 'command').map(t => t.resource), ...(e.run_in_background === true ? [] : counted.filter(r => !takes.some(t => t.resource === r)))]) {
             warnings.push(`roster: you hold ${resource} while this runs in the background. Call ${TOOL_NAMES.release} with resource "${resource}" when it finishes.`)
           }
         }
@@ -1130,6 +1150,7 @@ export const register: Register = (on, options) => {
           for (const resource of acquired) await releaseHold($, s, resource, ok, ran)
         }
         const freed: string[] = []
+        if (isBackground && ran) counted.length = 0 // moved to the background: its holds stay until released
         for (const r of counted) s.running.set(r, (s.running.get(r) ?? 1) - 1)
         // A run hold ends with the last of this session's commands on it; a start hold waits for its stop, unless the start failed or never ran.
         for (const r of counted) {

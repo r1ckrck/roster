@@ -389,7 +389,7 @@ test('a start pattern holds the gpu until its stop pattern runs, which tells who
   expect(w.files.has(`${MACHINE}/me-1.json`)).toBe(false)
   expect(sent.length).toBe(1)
   expect(sent[0]?.to).toContain('comfy-1')
-  expect(sent[0]?.text).toBe('roster: gpu is free now (agent-me released it). You are first in line: run your command again within 3m, or the next in line gets it.')
+  expect(sent[0]?.text).toBe('roster: gpu is free now (agent-me released it). You are first in line: if you have not run your command yet, run it within 3m, or the next in line gets it.')
 })
 
 test('closing the session frees its machine holds and tells whoever is in line', async ($, on) => {
@@ -796,4 +796,49 @@ test('a shared ram hold adds nothing to other sessions\' start notes', async ($,
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const note = (await $.prompt.context({ blocks: [] })).blocks.find(b => b.name === 'roster')?.text ?? ''
   expect(note.includes('This machine')).toBe(false)
+})
+
+// ---------- pre-release check ----------
+
+test('a gpu command the engine moves to the background keeps the gpu until released', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles())
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b7' } }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const r = await $.tool.call({ tool: 'Bash', command: 'python qgraphs.py batch' })
+  expect((r.context ?? []).join('\n')).toContain('Call mcp__roster__release with resource "gpu"')
+  expect(ownMachine(w).holds[0]).toMatchObject({ resource: 'gpu', how: 'background' })
+  expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(true)
+  expect(w.files.has(`${MACHINE_RUNS}/gpu.json`)).toBe(false)
+})
+
+test('waiting with the wait tool sends no message to itself', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  world(on, machineFiles())
+  const sent = captureSends(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const r = await $.tool.call({ tool: 'mcp__roster__wait', resource: 'gpu' })
+  expect(String(r.result)).toContain('gpu is free and yours')
+  expect(sent).toEqual([])
+})
+
+test('a waiter whose roster stopped writing its card loses its place in line', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  // Still in the session list, but its card is ten minutes old.
+  world(on, machineFiles({ [`${MACHINE}/comfy-1.json`]: machineCard({ updatedAt: new Date(T0 - 600_000).toISOString(), waiting: [{ resource: 'gpu', since: new Date(T0 - 900_000).toISOString() }] }) }))
+  let ran = 0
+  on('tool.call', () => { ran++; return { result: { stdout: '', stderr: '', interrupted: false } } })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
+  expect(ran).toBe(1)
+})
+
+test('a project resource named like a built-in object property is just a name', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({ [`${ROOT}/.claude/roster.json`]: JSON.stringify({ holds: { constructor: ['make it'] } }) }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false } }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  expect(own(w).name).toBe('agent-me')
+  await $.tool.call({ tool: 'Bash', command: 'make it' })
+  expect(JSON.parse(w.files.get(`${LIVE}/runs/constructor.json`) ?? '{}').resource).toBe('constructor')
 })

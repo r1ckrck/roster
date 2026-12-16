@@ -331,7 +331,7 @@ describe('machine', () => {
     expect(lines[1]).toBe('- gpu held by comfy-pc in comfy-studio for 40m, expects ~3h')
   })
   test('a wake message tells the first in line it has three minutes', () => {
-    expect(wakeText('gpu', 'comfy-pc', 'released')).toBe('roster: gpu is free now (comfy-pc released it). You are first in line: run your command again within 3m, or the next in line gets it.')
+    expect(wakeText('gpu', 'comfy-pc', 'released')).toBe('roster: gpu is free now (comfy-pc released it). You are first in line: if you have not run your command yet, run it within 3m, or the next in line gets it.')
     expect(wakeText('gpu', 'FC-main', 'passed')).toContain('(FC-main let its turn pass)')
     expect(wakeText('gpu', 'old', 'ended')).toContain("(old's session ended)")
   })
