@@ -703,12 +703,12 @@ const remainingMs = (h: Hold, now: number) => (h.expectMs ? h.expectMs - (now - 
 /** Why a command or hold on a one-at-a-time machine resource did not go ahead, and what to do. */
 export function machineBlock(
   resource: string, holders: readonly MachineHolder[], now: number,
-  middle = `${resource} is one at a time on this machine, so this command has not run yet. You are in line, and roster messages you when it is free; then run it.`,
+  middle = `${resource} is one at a time, so this command has not run yet. You are in line; run it once it is free.`,
 ): string {
   const lines = [`roster: wait: ${holders.map(h => machineHoldText(h, now)).join('; ')}.`, middle]
   const stale = holders.filter(h => isPossiblyStale(h.hold, now))
   if (stale.length) {
-    lines.push(`Ask ${stale.map(h => h.name).join(', ')} (SendMessage) whether ${stale.length === 1 ? 'it' : 'they'} still need${stale.length === 1 ? 's' : ''} ${resource}.`)
+    lines.push(`Ask ${stale.map(h => h.name).join(', ')} (SendMessage) whether ${stale.length === 1 ? 'it' : 'they'} still need${stale.length === 1 ? 's' : ''} ${resource}. If it does not answer, the person can run \`/roster free ${resource}\`.`)
   } else {
     const left = Math.max(...holders.map(h => remainingMs(h.hold, now) ?? Infinity))
     const waitHere = `call ${TOOL_NAMES.wait} with resource "${resource}" to wait here.`
@@ -716,7 +716,7 @@ export function machineBlock(
       ? `It is due to be free about now: ${waitHere}`
       : left <= WAIT_DEFAULT_MIN * 60_000
         ? `It should be free in about ${age(left)}: ${waitHere}`
-        : `Meanwhile do other work or end your turn; ${TOOL_NAMES.wait} waits here instead, up to ${WAIT_MAX_MIN} minutes.`)
+        : `To wait here, call ${TOOL_NAMES.wait} (up to ${WAIT_MAX_MIN}m); or do other work.`)
   }
   return lines.join(' ')
 }
@@ -730,12 +730,12 @@ export function queueBlock(resource: string, ahead: { name: string; wait: Wait }
  * when its own background command ends, and this one ends once the holder's claim is gone or replaced.
  */
 export function backgroundWaitHint(lockPath: string, holderId: string): string {
-  return `If you end your turn, first start this with the Bash tool and run_in_background, so you are woken when it is free (stop it if roster messages you first): while grep -qs '${holderId}' '${lockPath}'; do sleep 15; done`
+  return `To end your turn instead, first run this with Bash in the background; it wakes you when free: while grep -qs '${holderId}' '${lockPath}'; do sleep 15; done`
 }
 
 /** A one-at-a-time resource another session claimed a moment ago, before its card showed it. */
 export function lockBlock(resource: string, name: string): string {
-  return `roster: wait: ${resource} was just taken by ${name}. ${resource} is one at a time on this machine, so this command has not run yet. You are in line, and roster messages you when it is free; then run it.`
+  return `roster: wait: ${resource} was just taken by ${name}. ${resource} is one at a time, so this command has not run yet. You are in line; run it once it is free.`
 }
 
 /**

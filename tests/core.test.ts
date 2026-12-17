@@ -303,11 +303,11 @@ describe('machine', () => {
     const soon = machineBlock('gpu', holder(gpuHold({ since: ago(60_000), expectMs: 3 * 60_000 })), NOW)
     expect(soon).toContain('gpu held by comfy-pc in comfy-studio for 1m, expects ~3m.')
     expect(soon).toContain('call mcp__roster__wait with resource "gpu" to wait here')
-    expect(machineBlock('gpu', holder(gpuHold({ expectMs: 3 * 3_600_000 })), NOW)).toContain('Meanwhile do other work or end your turn')
+    expect(machineBlock('gpu', holder(gpuHold({ expectMs: 3 * 3_600_000 })), NOW)).toContain('To wait here, call mcp__roster__wait (up to 60m); or do other work.')
     expect(machineBlock('gpu', holder(gpuHold({ since: ago(4 * 60_000), expectMs: 3 * 60_000 })), NOW)).toContain('It is due to be free about now')
     const stale = machineBlock('gpu', holder(gpuHold({ since: ago(2 * 3_600_000) })), NOW)
     expect(stale).toContain('possibly stale')
-    expect(stale).toContain('Ask comfy-pc (SendMessage) whether it still needs gpu.')
+    expect(stale).toContain('Ask comfy-pc (SendMessage) whether it still needs gpu. If it does not answer, the person can run `/roster free gpu`.')
   })
   test('first in line: the earliest wait, until it has seen the resource free for three minutes', () => {
     const early = mpeer(mcard({ sessionId: 'a', name: 'early', waiting: [{ resource: 'gpu', since: ago(300_000) }] }))
