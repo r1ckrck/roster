@@ -247,7 +247,6 @@ function persist($: $, s: State): Promise<void> {
   return writing
 }
 
-// ---------- claims on one-at-a-time machine resources ----------
 
 const lockPath = (s: State, resource: string) => `${s.lockDir}/${resource}.json`
 const lockBody = (s: State, now: number) => JSON.stringify({ sessionId: s.sessionId, name: s.name, since: iso(now) })
@@ -312,7 +311,6 @@ async function moveLocks($: $, s: State): Promise<void> {
   }
 }
 
-// ---------- refresh ----------
 
 /** Rereads the session list, every card in the project and every machine card; queues notices when asked. */
 async function refresh($: $, s: State, notify: boolean, fromTick = false): Promise<void> {
@@ -462,7 +460,6 @@ async function wakeWaiters($: $, s: State, resource: string, by: string, why: Wa
   if (first) await send($, first.sessionId, wakeText(resource, by, why))
 }
 
-// ---------- holds ----------
 
 async function writeRun($: $, s: State, hold: Hold, ok: boolean | null): Promise<void> {
   const run: Run = {
@@ -544,7 +541,6 @@ async function recordMachineRun($: $, s: State, hold: Hold, ok: boolean | null):
   } catch { /* the history only feeds estimates and the board */ }
 }
 
-/** Frees a machine hold and its claim, and records the run when asked. */
 async function releaseMachineHold($: $, s: State, resource: string, ok: boolean | null, record: boolean): Promise<Hold | null> {
   const i = s.mholds.findIndex(h => h.resource === resource)
   const hold = s.mholds[i]
@@ -1183,7 +1179,7 @@ export const register: Register = (on, options) => {
     if (s && e.reason !== 'clear') {
       S = null
       s.tick?.cancel()
-      // The machine first, and the wake before any file work: the exit's bound is short, and an idle waiter hears no other way.
+      // The machine first: the exit's bound is short, and an idle waiter hears no other way.
       const ended = s.mholds.splice(0)
       const left = s.waiting.splice(0).map(w => w.resource)
       for (const h of ended) await releaseLock($, s, h.resource)

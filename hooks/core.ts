@@ -1,4 +1,4 @@
-// Pure logic: no `$`, no I/O. Everything here is unit-tested in core.test.ts.
+// Pure logic: no `$`, no I/O.
 
 export const CARD_VERSION = 1
 export const MAX_NOTES = 10
@@ -124,10 +124,8 @@ export type Wait = { resource: string; since: string; freeSeenAt?: string; woken
 
 export type MachineRun = { resource: string; pattern?: string; by: string; root: string; startedAt: string; endedAt: string; ok: boolean | null }
 
-/** A live session with a machine card. */
 export type MachinePeer = { sessionId: string; name: string; card: MachineCard }
 
-// ---------- paths ----------
 
 /** Forward slashes, no trailing slash (a bare drive or `/` keeps its own). */
 export function normPath(p: string): string {
@@ -156,7 +154,6 @@ export function relPath(file: string, root: string, isWin: boolean): string | nu
   return rest === '' ? null : rest
 }
 
-// ---------- git ----------
 
 /** Paths from `git status --porcelain -z`; a rename keeps only its new path. */
 export function parseGitStatus(z: string): string[] {
@@ -181,7 +178,6 @@ export function isDirty(rel: string, dirty: readonly string[], isWin: boolean): 
   })
 }
 
-// ---------- config and holds ----------
 
 const patternList = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((p): p is string => typeof p === 'string' && p.trim() !== '') : []
@@ -303,7 +299,6 @@ export function matchHolds(command: string, config: Config): string[] {
     .map(([resource]) => resource)
 }
 
-// ---------- cards ----------
 
 export function parseCard(text: string): Card | null {
   try {
@@ -437,14 +432,12 @@ export function listFor(card: Pick<Card, 'configDir'>, configDir: string, liveId
   return card.configDir && pathKey(card.configDir, isWin) === pathKey(configDir, isWin) ? liveIds : null
 }
 
-/** Whether a dead card may be deleted now. */
 export function isCardRemovable(card: Pick<Card, 'sessionId' | 'updatedAt'> | null, mtimeMs: number, liveIds: ReadonlySet<string> | null, now: number): boolean {
   if (card === null) return now - mtimeMs > LIVE_GRACE_MS
   if (isCardLive(card, liveIds, now)) return false
   return liveIds !== null || now - (Date.parse(card.updatedAt) || 0) > DEAD_DELETE_MS
 }
 
-// ---------- text ----------
 
 export function age(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -559,7 +552,6 @@ export function renderBoard(
   return out.join('\n')
 }
 
-// ---------- notices ----------
 
 export type Snapshot = Map<string, { name: string; holds: Set<string> }>
 
@@ -610,7 +602,6 @@ export function holdWarning(resource: string, holders: readonly Peer[], now: num
     : `${head} This ran alongside it.`
 }
 
-// ---------- machine ----------
 
 /** "90s", "20m", "3h", "1h30m", or a number of minutes; null when unreadable or not above zero. */
 export function parseDuration(value: unknown): number | null {
@@ -791,7 +782,7 @@ export function wakeText(resource: string, by: string, why: WakeReason): string 
   return `roster: ${resource} is free now (${how}). You are first in line: if you have not run your command yet, run it within ${age(FIRST_CLAIM_MS)}, or the next in line gets it.`
 }
 
-/** The start note's machine lines: none unless something is held or awaited, so an idle machine costs nothing. */
+/** The start note's machine lines: none unless a one-at-a-time resource is held or awaited, so an idle machine costs nothing. */
 export function renderMachineNote(
   config: Config,
   peers: readonly MachinePeer[],
@@ -813,7 +804,6 @@ export function renderMachineNote(
   return lines
 }
 
-/** The board's machine section. */
 export function renderMachineBoard(
   me: { name: string; root: string; holds: readonly Hold[]; waiting: readonly Wait[] },
   peers: readonly MachinePeer[],
