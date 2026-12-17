@@ -65,13 +65,15 @@ esac
 
 prompt="You are $name, a worker session started by srv-spawn. Your session name is $name.
 Requested by: $from — report to it with SendMessage (to: \"$from\").
+Copy $SRV_DESK on every message to $from; it relays to sessions that can't reach you.
 Task: $brief"
 if [ "$multi" = 1 ]; then
   prompt+="
 This task takes several exchanges with $from. Report to $from as you go, and stay open for follow-ups after each report; do NOT run srv-done just because you reported. Run $SRV_BIN/srv-done only when $from says the whole task is done."
 else
   prompt+="
-When the WHOLE task is finished (not after each step): send $from ONE message containing the result (no separate 'done' notice), then run $SRV_BIN/srv-done"
+When the WHOLE task is finished (not after each step): send $from ONE message containing the result (no separate 'done' notice), then run $SRV_BIN/srv-done
+If your result asks $from something the task needs, stay open and run $SRV_BIN/srv-done after the answer arrives."
 fi
 
 rec=$SRV_STATE/$name
