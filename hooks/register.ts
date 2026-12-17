@@ -638,7 +638,7 @@ async function answerMachineHold($: $, s: State, resource: string, input: Record
   if (blocker) {
     joinLine(s, resource, now)
     await persist($, s)
-    return blocker.replace('Nothing ran', `You do not hold ${resource}`)
+    return blocker.replace(/(T|t)his command has not run yet/, (_, t: string) => `${t === 'T' ? 'You' : 'you'} do not hold ${resource} yet`)
   }
   await takeMachineHold($, s, resource, 'manual', note, undefined, expect ?? undefined)
   await persist($, s)
@@ -675,7 +675,7 @@ async function answerWait($: $, s: State, input: Record<string, unknown>, signal
       const holders = machineHolders(s.mpeers, resource, s.freed)
       return holders.length
         ? machineBlock(resource, holders, now, `Still not free after ${minutes} minutes. ${stillInLine}`)
-        : `${blocker.split(' Nothing ran')[0]} Still not yours after ${minutes} minutes. ${stillInLine}`
+        : `${blocker.split(/(?<=\.) /)[0]} Still not yours after ${minutes} minutes. ${stillInLine}`
     }
     try {
       await $.clock.sleep(WAIT_POLL_MS, { signal })

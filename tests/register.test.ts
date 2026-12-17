@@ -336,7 +336,7 @@ test('a gpu held in another folder stops a gpu command, every time, and puts thi
   expect(text).toContain('one at a time on this machine')
   expect(text).toContain('mcp__roster__wait')
   const second = await $.tool.call({ tool: 'Bash', command: 'bl.cmd run sets/a.py' })
-  expect(second.text ?? second.deny ?? '').toContain('Nothing ran')
+  expect(second.text ?? second.deny ?? '').toContain('roster: wait: gpu held by comfy-pc')
   expect(ran).toBe(0)
   expect(ownMachine(w).waiting.map((x: { resource: string }) => x.resource)).toEqual(['gpu'])
 })
@@ -429,7 +429,7 @@ test('hold refuses a gpu held elsewhere and joins the line; ram is shared and ju
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
 
   const gpu = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
-  expect(String(gpu.result)).toContain('You do not hold gpu')
+  expect(String(gpu.result)).toContain('you do not hold gpu yet')
   expect(ownMachine(w).holds).toEqual([])
   expect(ownMachine(w).waiting[0].resource).toBe('gpu')
 
@@ -475,8 +475,11 @@ test('someone first in line keeps first claim on a free gpu', async ($, on) => {
   on('tool.call', () => { ran++; return { result: { stdout: '', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const r = await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
-  expect(r.text ?? r.deny ?? '').toContain('comfy-pc is first in line for it')
+  expect(r.text ?? r.deny ?? '').toContain('roster: wait: gpu is free, but comfy-pc is first in line for it')
+  expect(r.text ?? r.deny ?? '').toContain('This command has not run yet.')
   expect(ran).toBe(0)
+  const held = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(held.result)).toContain('You do not hold gpu yet.')
 })
 
 test('/roster free clears a stuck gpu hold for everyone', async ($, on) => {
@@ -532,7 +535,7 @@ test('a fresh claim by another session blocks the gpu before its card shows it',
   on('tool.call', () => { ran++; return { result: { stdout: '', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const r = await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
-  expect(r.text ?? r.deny ?? '').toContain('gpu was just taken by comfy-pc')
+  expect(r.text ?? r.deny ?? '').toContain('roster: wait: gpu was just taken by comfy-pc. gpu is one at a time on this machine, so this command has not run yet.')
   expect(ran).toBe(0)
 })
 

@@ -703,9 +703,9 @@ const remainingMs = (h: Hold, now: number) => (h.expectMs ? h.expectMs - (now - 
 /** Why a command or hold on a one-at-a-time machine resource did not go ahead, and what to do. */
 export function machineBlock(
   resource: string, holders: readonly MachineHolder[], now: number,
-  middle = `Nothing ran: ${resource} is one at a time on this machine. You are in line, and roster messages you when it is free; then run this again.`,
+  middle = `${resource} is one at a time on this machine, so this command has not run yet. You are in line, and roster messages you when it is free; then run it.`,
 ): string {
-  const lines = [`roster: ${holders.map(h => machineHoldText(h, now)).join('; ')}.`, middle]
+  const lines = [`roster: wait: ${holders.map(h => machineHoldText(h, now)).join('; ')}.`, middle]
   const stale = holders.filter(h => isPossiblyStale(h.hold, now))
   if (stale.length) {
     lines.push(`Ask ${stale.map(h => h.name).join(', ')} (SendMessage) whether ${stale.length === 1 ? 'it' : 'they'} still need${stale.length === 1 ? 's' : ''} ${resource}.`)
@@ -722,12 +722,12 @@ export function machineBlock(
 }
 
 export function queueBlock(resource: string, ahead: { name: string; wait: Wait }, now: number): string {
-  return `roster: ${resource} is free, but ${ahead.name} is first in line for it (waiting ${since(ahead.wait.since, now)}). Nothing ran. You are in line after them, and roster messages you when it is free; then run this again.`
+  return `roster: wait: ${resource} is free, but ${ahead.name} is first in line for it (waiting ${since(ahead.wait.since, now)}). This command has not run yet. You are in line after them, and roster messages you when it is your turn; then run it.`
 }
 
 /** A one-at-a-time resource another session claimed a moment ago, before its card showed it. */
 export function lockBlock(resource: string, name: string): string {
-  return `roster: ${resource} was just taken by ${name}. Nothing ran: ${resource} is one at a time on this machine. You are in line, and roster messages you when it is free; then run this again.`
+  return `roster: wait: ${resource} was just taken by ${name}. ${resource} is one at a time on this machine, so this command has not run yet. You are in line, and roster messages you when it is free; then run it.`
 }
 
 /**
