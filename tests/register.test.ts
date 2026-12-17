@@ -288,7 +288,6 @@ test('closing the session removes its card and frees its holds', async ($, on) =
   expect(JSON.parse(w.files.get(`${LIVE}/runs/deploy.json`) ?? '{}').resource).toBe('deploy')
 })
 
-// ---------- machine holds: one machine, every folder ----------
 
 const MACHINE = `${HOME}/.claude/roster/machine`
 const MACHINE_RUNS = `${HOME}/.claude/roster/runs`
@@ -439,9 +438,10 @@ test('hold refuses a gpu held elsewhere and joins the line; ram is shared and ju
   expect((ram.context ?? []).join('\n')).toContain('ram held by comfy-pc in comfy for 1m (wan batch)')
 })
 
-test('wait returns once the gpu is free and this session is first in line', async ($, on) => {
+test('wait returns once the gpu is free and this session is first in line, with no message to itself', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const w = world(on, machineFiles({ [`${MACHINE}/comfy-1.json`]: machineCard({ holds: [gpuHold({ expectMs: 41 * 60_000 })] }) }))
+  const sent = captureSends(on)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const waiting = $.tool.call({ tool: 'mcp__roster__wait', resource: 'gpu' })
   await clock.advance(5_000)
@@ -450,6 +450,8 @@ test('wait returns once the gpu is free and this session is first in line', asyn
   await clock.advance(5_000)
   const r = await waiting
   expect(String(r.result)).toContain('gpu is free and yours')
+  // Waiting in the tool, it hears the answer there: no message to itself.
+  expect(sent).toEqual([])
 })
 
 test('wait gives up after its minutes and keeps this session in line', async ($, on) => {
@@ -501,21 +503,24 @@ test('the start note shows machine holds from other folders, and the board lists
   expect(String(board.result)).toContain('this machine:')
 })
 
-test('a holder past its estimate is told once', async ($, on) => {
+test('a gpu holder past its estimate is told once, through a look at the board; a shared ram holder is not', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   world(on, machineFiles())
   on('tool.call', () => ({ result: 'x' }))
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu', expect: '10m' })
-  await clock.advance(16 * 60_000)
+  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'ram' })
+  await clock.advance(70 * 60_000)
+  await $.tool.call({ tool: 'mcp__roster__board' })
   const r = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
-  expect((r.context ?? []).join('\n')).toContain('past your ~10m estimate')
+  const text = (r.context ?? []).join('\n')
+  expect(text).toContain('past your ~10m estimate')
+  expect(text.includes('you have held ram')).toBe(false)
   await clock.advance(60_000)
   const again = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
   expect((again.context ?? []).join('\n').includes('estimate')).toBe(false)
 })
 
-// ---------- review fixes ----------
 
 const LOCKS = `${HOME}/.claude/roster/locks`
 const lockFor = (sessionId: string, name: string, sinceMs: number) => JSON.stringify({ sessionId, name, since: new Date(sinceMs).toISOString() })
@@ -655,21 +660,6 @@ test('a reload keeps a running command\'s gpu hold while its claim stands, and d
   expect(w.files.has(`${MACHINE}/me-1.json`)).toBe(false)
 })
 
-test('the overdue reminder survives a look at the board and reaches the agent', async ($, on) => {
-  const clock = mock.clock(on, { now: T0 })
-  world(on, machineFiles())
-  on('tool.call', () => ({ result: 'x' }))
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu', expect: '10m' })
-  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'ram' })
-  await clock.advance(70 * 60_000)
-  await $.tool.call({ tool: 'mcp__roster__board' })
-  const r = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
-  const text = (r.context ?? []).join('\n')
-  expect(text).toContain('you have held gpu')
-  expect(text.includes('you have held ram')).toBe(false)
-})
-
 test('wait giving up on a stale holder still says to ask it', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const stale = gpuHold({ since: new Date(T0 - 2 * 3_600_000).toISOString(), expectMs: undefined })
@@ -693,7 +683,6 @@ test('with gpu patterns set but nothing held, the start note adds nothing', asyn
   expect(note.includes('This machine')).toBe(false)
 })
 
-// ---------- second review ----------
 
 test('a waiter that finds itself first with the gpu free tells itself once', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
@@ -798,7 +787,6 @@ test('a shared ram hold adds nothing to other sessions\' start notes', async ($,
   expect(note.includes('This machine')).toBe(false)
 })
 
-// ---------- pre-release check ----------
 
 test('a gpu command the engine moves to the background keeps the gpu until released', async ($, on) => {
   mock.clock(on, { now: T0 })
@@ -810,16 +798,6 @@ test('a gpu command the engine moves to the background keeps the gpu until relea
   expect(ownMachine(w).holds[0]).toMatchObject({ resource: 'gpu', how: 'background' })
   expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(true)
   expect(w.files.has(`${MACHINE_RUNS}/gpu.json`)).toBe(false)
-})
-
-test('waiting with the wait tool sends no message to itself', async ($, on) => {
-  mock.clock(on, { now: T0 })
-  world(on, machineFiles())
-  const sent = captureSends(on)
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__wait', resource: 'gpu' })
-  expect(String(r.result)).toContain('gpu is free and yours')
-  expect(sent).toEqual([])
 })
 
 test('a waiter whose roster stopped writing its card loses its place in line', async ($, on) => {
