@@ -703,12 +703,12 @@ const remainingMs = (h: Hold, now: number) => (h.expectMs ? h.expectMs - (now - 
 /** Why a command or hold on a one-at-a-time machine resource did not go ahead, and what to do. */
 export function machineBlock(
   resource: string, holders: readonly MachineHolder[], now: number,
-  middle = `${resource} is one at a time, so this command has not run yet. You are in line; run it once it is free.`,
+  middle = `This command has not run yet. You are in line; run it once it is free.`,
 ): string {
   const lines = [`roster: wait: ${holders.map(h => machineHoldText(h, now)).join('; ')}.`, middle]
   const stale = holders.filter(h => isPossiblyStale(h.hold, now))
   if (stale.length) {
-    lines.push(`Ask ${stale.map(h => h.name).join(', ')} (SendMessage) whether ${stale.length === 1 ? 'it' : 'they'} still need${stale.length === 1 ? 's' : ''} ${resource}. If it does not answer, the person can run \`/roster free ${resource}\`.`)
+    lines.push(`Ask ${stale.map(h => h.name).join(', ')} (SendMessage) whether ${stale.length === 1 ? 'it' : 'they'} still need${stale.length === 1 ? 's' : ''} ${resource}. If ${stale.length === 1 ? 'it does' : 'they do'} not answer, the person can run \`/roster free ${resource}\`.`)
   } else {
     const left = Math.max(...holders.map(h => remainingMs(h.hold, now) ?? Infinity))
     const waitHere = `call ${TOOL_NAMES.wait} with resource "${resource}" to wait here.`
@@ -722,7 +722,7 @@ export function machineBlock(
 }
 
 export function queueBlock(resource: string, ahead: { name: string; wait: Wait }, now: number): string {
-  return `roster: wait: ${resource} is free, but ${ahead.name} is first in line for it (waiting ${since(ahead.wait.since, now)}). This command has not run yet. You are in line after them, and roster messages you when it is your turn; then run it.`
+  return `roster: wait: ${resource} is free, but ${ahead.name} is first in line for it (waiting ${since(ahead.wait.since, now)}). This command has not run yet. You are in line after them; run it when roster messages you, or call ${TOOL_NAMES.wait} to wait here.`
 }
 
 /**
@@ -735,7 +735,7 @@ export function backgroundWaitHint(lockPath: string, holderId: string): string {
 
 /** A one-at-a-time resource another session claimed a moment ago, before its card showed it. */
 export function lockBlock(resource: string, name: string): string {
-  return `roster: wait: ${resource} was just taken by ${name}. ${resource} is one at a time, so this command has not run yet. You are in line; run it once it is free.`
+  return `roster: wait: ${resource} was just taken by ${name}. This command has not run yet. You are in line; run it once it is free.`
 }
 
 /**

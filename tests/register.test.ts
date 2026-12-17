@@ -336,7 +336,7 @@ test('a gpu held in another folder stops a gpu command, every time, and puts thi
   const first = await $.tool.call({ tool: 'Bash', command: 'bl.cmd run sets/a.py' })
   const text = first.text ?? first.deny ?? ''
   expect(text).toContain('gpu held by comfy-pc in comfy for 40m (python main.py --port 8199), expects ~3h')
-  expect(text).toContain('gpu is one at a time, so this command has not run yet.')
+  expect(text).toContain('This command has not run yet.')
   expect(text).toContain('mcp__roster__wait')
   // An agent that ends its turn gets a background wait that ends when the holder's claim is gone or replaced.
   expect(text).toContain(`while grep -qs 'comfy-1' '${HOME}/.claude/roster/locks/gpu.json'; do sleep 15; done`)
@@ -440,7 +440,7 @@ test('hold refuses a gpu held elsewhere and joins the line; ram is shared and ju
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
 
   const gpu = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
-  expect(String(gpu.result)).toContain('you do not hold gpu yet')
+  expect(String(gpu.result)).toContain('You do not hold gpu yet. You are in line; hold it again once it is free.')
   expect(ownMachine(w).holds).toEqual([])
   expect(ownMachine(w).waiting[0].resource).toBe('gpu')
 
@@ -546,7 +546,7 @@ test('a fresh claim by another session blocks the gpu before its card shows it',
   on('tool.call', () => { ran++; return { result: { stdout: '', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const r = await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
-  expect(r.text ?? r.deny ?? '').toContain('roster: wait: gpu was just taken by comfy-pc. gpu is one at a time, so this command has not run yet.')
+  expect(r.text ?? r.deny ?? '').toContain('roster: wait: gpu was just taken by comfy-pc. This command has not run yet.')
   expect(ran).toBe(0)
 })
 

@@ -662,7 +662,7 @@ async function answerMachineHold($: $, s: State, resource: string, input: Record
   if (blocker) {
     joinLine(s, resource, now)
     await persist($, s)
-    return blocker.replace(/(T|t)his command has not run yet/, (_, t: string) => `${t === 'T' ? 'You' : 'you'} do not hold ${resource} yet`)
+    return blocker.replace('This command has not run yet', `You do not hold ${resource} yet`).replace(/\brun it\b/, 'hold it again')
   }
   await takeMachineHold($, s, resource, 'manual', note, undefined, expect ?? undefined)
   await persist($, s)
