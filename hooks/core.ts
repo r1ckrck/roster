@@ -725,6 +725,14 @@ export function queueBlock(resource: string, ahead: { name: string; wait: Wait }
   return `roster: wait: ${resource} is free, but ${ahead.name} is first in line for it (waiting ${since(ahead.wait.since, now)}). This command has not run yet. You are in line after them, and roster messages you when it is your turn; then run it.`
 }
 
+/**
+ * How an agent that ends its turn gets woken when a held resource frees: Claude Code wakes an agent
+ * when its own background command ends, and this one ends once the holder's claim is gone or replaced.
+ */
+export function backgroundWaitHint(lockPath: string, holderId: string): string {
+  return `If you end your turn, first start this with the Bash tool and run_in_background, so you are woken when it is free (stop it if roster messages you first): while grep -qs '${holderId}' '${lockPath}'; do sleep 15; done`
+}
+
 /** A one-at-a-time resource another session claimed a moment ago, before its card showed it. */
 export function lockBlock(resource: string, name: string): string {
   return `roster: wait: ${resource} was just taken by ${name}. ${resource} is one at a time on this machine, so this command has not run yet. You are in line, and roster messages you when it is free; then run it.`

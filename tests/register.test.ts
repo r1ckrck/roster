@@ -325,7 +325,10 @@ function captureSends(on: On): { to: string; text: string }[] {
 
 test('a gpu held in another folder stops a gpu command, every time, and puts this session in line', async ($, on) => {
   mock.clock(on, { now: T0 })
-  const w = world(on, machineFiles({ [`${MACHINE}/comfy-1.json`]: machineCard({ holds: [gpuHold()] }) }))
+  const w = world(on, machineFiles({
+    [`${MACHINE}/comfy-1.json`]: machineCard({ holds: [gpuHold()] }),
+    [`${HOME}/.claude/roster/locks/gpu.json`]: JSON.stringify({ sessionId: 'comfy-1', name: 'comfy-pc', since: new Date(T0 - 40 * 60_000).toISOString() }),
+  }))
   let ran = 0
   on('tool.call', () => { ran++; return { result: { stdout: 'ok', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
@@ -335,6 +338,8 @@ test('a gpu held in another folder stops a gpu command, every time, and puts thi
   expect(text).toContain('gpu held by comfy-pc in comfy for 40m (python main.py --port 8199), expects ~3h')
   expect(text).toContain('one at a time on this machine')
   expect(text).toContain('mcp__roster__wait')
+  // An agent that ends its turn gets a background wait that ends when the holder's claim is gone or replaced.
+  expect(text).toContain(`while grep -qs 'comfy-1' '${HOME}/.claude/roster/locks/gpu.json'; do sleep 15; done`)
   const second = await $.tool.call({ tool: 'Bash', command: 'bl.cmd run sets/a.py' })
   expect(second.text ?? second.deny ?? '').toContain('roster: wait: gpu held by comfy-pc')
   expect(ran).toBe(0)
@@ -412,10 +417,16 @@ test("a crashed holder's card is removed and whoever is in line is told", async 
   const w = world(on, machineFiles({
     [`${MACHINE}/dead-1.json`]: crashed,
     [`${MACHINE}/comfy-1.json`]: machineCard({ waiting: [{ resource: 'gpu', since: new Date(T0 - 60_000).toISOString() }] }),
+    [`${HOME}/.claude/roster/locks/gpu.json`]: JSON.stringify({ sessionId: 'dead-1', name: 'old-render', since: new Date(T0 - 40 * 60_000).toISOString() }),
+    // A claim whose session crashed before its card showed it.
+    [`${HOME}/.claude/roster/locks/vram.json`]: JSON.stringify({ sessionId: 'ghost-9', name: 'ghost', since: new Date(T0 - 40 * 60_000).toISOString() }),
   }))
   const sent = captureSends(on)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   expect(w.files.has(`${MACHINE}/dead-1.json`)).toBe(false)
+  // Claims whose owners are gone go too, card or not, so background waits watching them end.
+  expect(w.files.has(`${HOME}/.claude/roster/locks/gpu.json`)).toBe(false)
+  expect(w.files.has(`${HOME}/.claude/roster/locks/vram.json`)).toBe(false)
   expect(sent.length).toBe(1)
   expect(sent[0]?.text).toContain("gpu is free now (old-render's session ended)")
 })

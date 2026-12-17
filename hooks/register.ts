@@ -1,7 +1,7 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
-  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, capNotes, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
@@ -278,6 +278,16 @@ async function claimLock($: $, s: State, resource: string): Promise<Lock | null>
   return unknown(await $.clock.now())
 }
 
+async function removeClaim($: $, path: string, version: number | undefined): Promise<void> {
+  await (version === undefined ? $.fs.remove(path) : $.fs.remove(path, { ifVersion: version })).catch(() => {})
+}
+
+/** The background-wait hint for a resource whose claim file names a holder, else nothing. */
+async function waitHint($: $, s: State, resource: string): Promise<string> {
+  const owner = parseLock(await readText($, lockPath(s, resource)))
+  return owner?.sessionId && owner.sessionId !== s.sessionId ? ` ${backgroundWaitHint(lockPath(s, resource), owner.sessionId)}` : ''
+}
+
 /** Another live session's claim on a resource, if any. */
 async function otherClaim($: $, s: State, resource: string): Promise<Lock | null> {
   const path = lockPath(s, resource)
@@ -389,6 +399,19 @@ async function refreshMachine(
 
   // A crashed session held or was first in line for these: the next in line hears. When that is
   // this session, it found the crash on its own timer, likely idle, and nobody else will tell it.
+  // A claim whose owner is gone goes too, card or not: background waits watching it end.
+  let claims: Awaited<ReturnType<$['fs']['list']>> = []
+  try { claims = await $.fs.list(s.lockDir) } catch { claims = [] }
+  for (const e of claims) {
+    if (e.kind !== 'file' || !e.name.endsWith('.json')) continue
+    const path = `${s.lockDir}/${e.name}`
+    const stat = await $.fs.stat(path).catch(() => null)
+    if (!stat) continue
+    const owner = parseLock(await readText($, path))
+    if (owner?.sessionId === s.sessionId) continue
+    if (isLockStale(owner, stat.mtimeMs, liveIds, fresh, s.freed[e.name.slice(0, -5)], now)) await removeClaim($, path, stat.version)
+  }
+
   for (const card of dead) {
     for (const resource of new Set([...card.holds, ...card.waiting].map(x => x.resource))) {
       if (!s.waiting.some(w => w.resource === resource)) await wakeWaiters($, s, resource, card.name, 'ended')
@@ -599,11 +622,12 @@ async function board($: $, s: State): Promise<string> {
 /** What stops this session taking a one-at-a-time resource: a holder, someone ahead in line, or a fresh claim. */
 async function machineBlocker($: $, s: State, resource: string, now: number): Promise<string | null> {
   const holders = machineHolders(s.mpeers, resource, s.freed)
-  if (holders.length) return machineBlock(resource, holders, now)
+  if (holders.length) return `${machineBlock(resource, holders, now)}${await waitHint($, s, resource)}`
+  // Free, with someone ahead: there is no claim file to watch, so mcp__roster__wait is the way to wait.
   const ahead = aheadInLine(s.mpeers, resource, s.waiting.find(w => w.resource === resource), now, s.freed[resource])
   if (ahead) return queueBlock(resource, ahead, now)
   const claim = await otherClaim($, s, resource)
-  return claim ? lockBlock(resource, claim.name) : null
+  return claim ? `${lockBlock(resource, claim.name)}${await waitHint($, s, resource)}` : null
 }
 
 function joinLine(s: State, resource: string, now: number): void {
@@ -633,7 +657,7 @@ async function answerMachineHold($: $, s: State, resource: string, input: Record
   let blocker = await machineBlocker($, s, resource, now)
   if (!blocker) {
     const owner = await claimLock($, s, resource)
-    if (owner) blocker = lockBlock(resource, owner.name)
+    if (owner) blocker = `${lockBlock(resource, owner.name)}${await waitHint($, s, resource)}`
   }
   if (blocker) {
     joinLine(s, resource, now)
@@ -673,9 +697,10 @@ async function answerWait($: $, s: State, input: Record<string, unknown>, signal
     if (now - start >= minutes * 60_000) {
       await persist($, s)
       const holders = machineHolders(s.mpeers, resource, s.freed)
-      return holders.length
+      const head = holders.length
         ? machineBlock(resource, holders, now, `Still not free after ${minutes} minutes. ${stillInLine}`)
         : `${blocker.split(/(?<=\.) /)[0]} Still not yours after ${minutes} minutes. ${stillInLine}`
+      return `${head}${await waitHint($, s, resource)}`
     }
     try {
       await $.clock.sleep(WAIT_POLL_MS, { signal })
@@ -766,7 +791,7 @@ async function freeMachineResource($: $, s: State, resource: string): Promise<st
   const stat = await $.fs.stat(lockPath(s, resource)).catch(() => null)
   const claim = stat ? parseLock(await readText($, lockPath(s, resource))) : null
   if (stat && (!claim || (Date.parse(claim.since) || 0) <= now)) {
-    await (stat.version === undefined ? $.fs.remove(lockPath(s, resource)) : $.fs.remove(lockPath(s, resource), { ifVersion: stat.version })).catch(() => {})
+    await removeClaim($, lockPath(s, resource), stat.version)
   }
   s.locks.delete(resource)
   await releaseMachineHold($, s, resource, false, true)
@@ -882,7 +907,7 @@ async function start($: $, cwd: string): Promise<State> {
       for (const h of priorMachine.holds) {
         const stat = await $.fs.stat(lockPath(s, h.resource)).catch(() => null)
         const owner = stat ? parseLock(await readText($, lockPath(s, h.resource))) : null
-        if (stat?.version !== undefined && owner?.sessionId === sessionId) await $.fs.remove(lockPath(s, h.resource), { ifVersion: stat.version }).catch(() => {})
+        if (stat && owner?.sessionId === sessionId) await removeClaim($, lockPath(s, h.resource), stat.version)
       }
     }
   }
@@ -1072,7 +1097,7 @@ export const register: Register = (on, options) => {
           // A claim this session already had (another of its commands) is not this call's to give back.
           const hadClaim = s.locks.has(t.resource)
           const owner = await claimLock($, s, t.resource)
-          if (owner) blocker = lockBlock(t.resource, owner.name)
+          if (owner) blocker = `${lockBlock(t.resource, owner.name)}${await waitHint($, s, t.resource)}`
           else if (!hadClaim) claimed.push(t.resource)
         }
         if (!blocker) continue
