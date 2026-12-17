@@ -1,0 +1,17 @@
+# Constraints
+
+Facts about Claude Code and its mod API that the code depends on. Read before you change `hooks/`.
+
+| Fact | What it means here |
+|---|---|
+| `session.end` hooks of every plugin and core share one short wall-clock bound (1.5 s by default). | Send wakes before any slow work. Starting a process (PowerShell on Windows) can use up the bound. |
+| A `tool.call` hook has about 10 s of its own time; `$.clock.sleep` counts toward it, other `$` calls and `next()` don't. A hook on a tool the plugin registered has no budget. | A Bash hook can't wait for a resource. `mcp__roster__wait` can, because roster registered it. |
+| `$.fs.write(path, text, { ifVersion: 0 })` creates a file only where none exists, atomically among sessions that share one Claude folder. | The only cross-session lock. Not atomic against plain writes, other OS users or other machines. |
+| `$.fs.stat` can return no `version`. | Conditional removes fall back to a plain remove. |
+| A reader can find a file empty or half written. `$.fs.rename` replaces in one step, but can fail on Windows while the target is open. | Cards are written beside and renamed, with a plain write as fallback. |
+| Claude Code moves a foreground Bash call to the background past its timeout (2 min by default) or on Ctrl+B. The result then carries `backgroundTaskId`, and the command keeps running. | A hold taken by that command stays until released. |
+| A hot reload runs `register` and `session.start` again in the same process, while the old module's running hooks finish. A resumed session is a new process (`CLAUDE_PID` from `$.process.hookEnv()`). | Holds carry over a reload only while their claim stands, and never into a new process. |
+| `~/.claude/sessions/*.json` is Claude Code's session list, in its own format. | Trust it only when it lists this session; otherwise go by card heartbeats. |
+| Edit, Write and NotebookEdit hooks don't see files changed by shell commands. | Changed-file lists miss shell edits. |
+| `$.session.send` to an idle session wakes it. It is missing on older engines. | Wakes go through `send()`, which never throws. |
+| `claude plugin test` fakes only the host's OS. | Windows behaviour is checked only by running the suite on the PC. |
