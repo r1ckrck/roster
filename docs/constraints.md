@@ -14,4 +14,5 @@ Facts about Claude Code and its mod API that the code depends on. Read before yo
 | `~/.claude/sessions/*.json` is Claude Code's session list, in its own format. | Trust it only when it lists this session; otherwise go by card heartbeats. |
 | Edit, Write and NotebookEdit hooks don't see files changed by shell commands. | Changed-file lists miss shell edits. |
 | `$.session.send` to an idle session wakes it. It is missing on older engines. | Wakes go through `send()`, which never throws. |
+| The `claude-code` module's types exist only once the engine loads the mod; the repo has no tsconfig. | typescript-lsp flags the `claude-code` import. `claude plugin validate .` is the type check. |
 | `claude plugin test` fakes only the host's OS. | Windows behaviour is checked only by running the suite on the PC. |
