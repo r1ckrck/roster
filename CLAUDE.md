@@ -1,0 +1,31 @@
+# roster
+
+A Claude Code mod (plugin) that lets agents see each other: in one folder through cards and holds on shared resources, and across folders through machine holds such as one-at-a-time `gpu`. Published on GitHub and installed on every device from the `r1ckrck-claude-mods` marketplace.
+
+## Folders
+
+| Folder | Holds |
+|---|---|
+| `hooks/` | `core.ts`: pure logic, no `$` or I/O. `register.ts`: the hooks and all I/O. |
+| `tests/` | `claude plugin test` suites for both, against an in-memory machine of the host's OS. |
+| `server/` | The optional server desk (`srv-*` scripts, systemd units). Published, but not part of the plugin. |
+| `.claude-plugin/` | `plugin.json` (name, version, settings) and the repo's own `marketplace.json`. |
+
+## Docs
+
+| Read | When |
+|---|---|
+| `README.md` | Before you change what roster does or tells agents. It is the design and the published user guide. |
+| `docs/constraints.md` | Before you change `hooks/`. |
+| `docs/status.md` | For open work and questions. |
+
+## Working here
+
+- Stack: TypeScript on the Claude Code mod API (skill `plugin-authoring`), bash for `server/bin/`.
+- Run: `claude --plugin-dir .` · Check: `claude plugin validate .` · Tests: `claude plugin test .`
+- Live check: two `claude -p --plugin-dir . --settings '{"enabledPlugins":{"roster@r1ckrck-claude-mods":false}}'` sessions in two scratch folders, each with a `.claude/roster.json` pattern, one holding while the other tries. Delete `~/.claude/roster/` afterwards if it didn't exist before.
+- Going live: a push to `main` publishes. `origin` pushes to git.nesh.studio and to the public GitHub repo, and every device takes it on its next `claude plugin update`. Commit, never push; Rick pushes or tells you to. Bump `version` in `.claude-plugin/plugin.json` in the release commit, since installs are cached by version. Undo: revert, bump the version again, push.
+- Other text: `README.md`, `server/README.md`, `server/CLAUDE.md.example` and `LICENSE` are published product text. Fix facts the code contradicts; keep their scope and voice.
+- The mod API floor is in README's Install section (Claude Code 2.1.339). Raise it there in the same commit when code uses a newer API.
+- Take a one-at-a-time machine resource only through `claimLock` in `register.ts`, and free it through `releaseLock`. The claim file is what keeps two sessions off the GPU; a card alone doesn't.
+- Windows behaviour is tested only on the PC: before a release, run `claude plugin test` there.
