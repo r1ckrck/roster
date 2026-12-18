@@ -11,13 +11,13 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
-function world(on: On, files: Record<string, string>, dirty = ''): World {
+function world(on: On, files: Record<string, string>, dirty = '', env: Record<string, string> = {}): World {
   const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], alive: new Set([4242]) }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
@@ -28,7 +28,7 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
     return versions.get(k)!
   }
   const bump = (k: string) => { versions.set(k, seq++); return versions.get(k)! }
-  mock.env(on, WIN ? { OS: 'Windows_NT', USERPROFILE: native(HOME) } : { HOME })
+  mock.env(on, { ...(WIN ? { OS: 'Windows_NT', USERPROFILE: native(HOME) } : { HOME }), ...env })
   mock.store(on)
   on('session.id', () => ({ value: w.id }))
   on('session.root', () => ({ value: ROOT }))
@@ -91,6 +91,8 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
     if (cmd === 'powershell') { w.files.delete(norm(e.init?.env?.ROSTER_PATH ?? '')); return done(0) }
     if (cmd === 'rm') { w.files.delete(norm(e.argv[2] ?? '')); return done(0) }
     if (cmd === 'hostname') { w.toolsAtHostname ??= [...w.tools]; return done(0, 'testhost.local\n') }
+    // This session's own command line: CLAUDE_PID is 4242.
+    if (cmd === 'ps' && sub === '-ww') return w.args && e.argv[5] === '4242' ? done(0, `${w.args}\n`) : done(1)
     if (cmd === 'ps') return done(w.alive.has(Number(e.argv[2])) ? 0 : 1)
     return done(1)
   })
@@ -846,6 +848,44 @@ test('a waiter whose roster stopped writing its card loses its place in line', a
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
   expect(ran).toBe(1)
+})
+
+test('a desk keeps ROSTER_NAME through a retitle; a session below it keeps its own name', async ($, on) => {
+  // Windows: no desks; the process check is not made there.
+  if (WIN) return
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles(), '', { ROSTER_NAME: 'homelab-desk' })
+  // A session remote control spawned: its command line carries --sdk-url.
+  w.args = '/home/ai/.local/share/claude/versions/2.1.352 --print --sdk-url https://api.test/v1/code/sessions/cse_1 --input-format stream-json'
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect(own(w).name).toBe('homelab-desk')
+  // Claude Code retitles it.
+  w.files.set(`${SESSIONS}/1.json`, registry('me-1', 'Failing WD Red disk warranty check'))
+  await clock.advance(31_000)
+  expect(own(w).name).toBe('homelab-desk')
+})
+
+test('a second session the desk\'s server spawns keeps its own name while the desk holds it', async ($, on) => {
+  if (WIN) return
+  mock.clock(on, { now: T0 })
+  // The desk, started an hour earlier, holds the name; it is in the session list as homelab-2b.
+  const w = world(on, baseFiles({
+    [`${SESSIONS}/2.json`]: registry('art-1', 'homelab-2b'),
+    [`${LIVE}/art-1.json`]: peerCard({ name: 'homelab-desk' }),
+  }), '', { ROSTER_NAME: 'homelab-desk' })
+  w.args = 'claude --print --sdk-url https://api.test/v1/code/sessions/cse_2'
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect(own(w).name).toBe('agent-me')
+  // Its board shows the desk by the desk's own name, not the session list's.
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__roster__board' }))).toContain('homelab-desk')
+})
+
+test('ROSTER_NAME inherited by a worker or script below a desk is not its name', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles(), '', { ROSTER_NAME: 'homelab-desk' })
+  w.args = 'claude --remote-control --name srv-fix'
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect(own(w).name).toBe('agent-me')
 })
 
 test('a project resource named like a built-in object property is just a name', async ($, on) => {

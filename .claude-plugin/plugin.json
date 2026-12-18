@@ -1,6 +1,6 @@
 {
   "name": "roster",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Agents sharing a folder see who else is on, what they have changed and which shared resources they hold; agents across folders share the machine's GPU one at a time.",
   "author": { "name": "r1ckrck" },
   "license": "GPL-3.0-only",

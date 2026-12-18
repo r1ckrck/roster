@@ -54,14 +54,14 @@ SRV_HARD_MAX=86400        # close after 24h no matter what
 SRV_HALL_WAIT=45          # with hall set up: wait up to this for a new worker's first sync
 ```
 
-**5. The desk service.** Edit `server/systemd/claude-desk.service` (user, folder, claude path, `--name`), then:
+**5. The desk service.** Edit `server/systemd/claude-desk.service` (user, folder, claude path, `--name` and `ROSTER_NAME`, the same name), then:
 
 ```
 sudo cp ~agent/roster/server/systemd/claude-desk.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now claude-desk
 ```
 
-The service's start-up session is the desk. It shows in `/peers` on your other machines under its `--name`. Sessions on the server itself see a generated name instead until you rename it once: open the desk in the Claude app and type `/rename server-desk`. The name then holds across restarts.
+The service's start-up session is the desk. It shows in `/peers` on your other machines under its `--name`. Its roster card, board entry and hall address take `ROSTER_NAME`, whatever Claude Code calls the session, so agents on every device reach it as `server-desk`. Other sessions you open on the server from the app keep their own names while the desk holds it. Claude Code's own label (ListAgents, the app) shows a generated name until you rename it once: open the desk in the Claude app and type `/rename server-desk`. That label then holds across restarts.
 
 **6. The reap timer**, as `agent`:
 
@@ -99,7 +99,7 @@ Logs: `~/.local/state/srv/srv.log`.
 
 ## Good to know
 
-- **The desk resumes its session.** On every restart, `claude remote-control` resumes the session it last recorded for the folder (`~/.claude/projects/<folder>/bridge-pointer.json`), so changing `--name` doesn't rename it. Rename it with `/rename` from the Claude app, which also changes the name agents on the server see. For a fresh desk: stop the service, move that pointer file aside, start it.
+- **The desk resumes its session.** On every restart, `claude remote-control` resumes the session it last recorded for the folder (`~/.claude/projects/<folder>/bridge-pointer.json`), so changing `--name` doesn't rename it. Rename it with `/rename` from the Claude app; that changes Claude Code's label only, since roster names the desk by `ROSTER_NAME`. For a fresh desk: stop the service, move that pointer file aside, start it.
 - **"This folder is already served…"** can stop the first start after a fresh desk. It clears itself within about a minute; `Restart=on-failure` brings it up.
 - **A restart of the desk service usually closes every worker**: the desk normally starts the workers' tmux server, so it runs under the service. Start more afterwards.
 - **Running sessions keep their old version and rules.** A long-running desk keeps its Claude Code binary, plugins and CLAUDE.md until restarted. `/reload-plugins` isn't available over Remote Control, so restart the service.

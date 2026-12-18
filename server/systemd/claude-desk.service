@@ -1,6 +1,6 @@
 # System unit: keeps Claude Code's Remote Control server running as the agent user.
 # Its start-up session is the desk. Edit User, WorkingDirectory, the claude path
-# and --name, then install to /etc/systemd/system/claude-desk.service.
+# and --name (with ROSTER_NAME, the same name), then install to /etc/systemd/system/claude-desk.service.
 [Unit]
 Description=Claude Code Remote Control (desk)
 After=network-online.target
@@ -9,6 +9,9 @@ Wants=network-online.target
 [Service]
 User=agent
 WorkingDirectory=/opt/desk
+# The desk's roster card and hall address, fixed: Claude Code generates and retitles the spawned
+# session's own name. Only the desk takes it; workers and scripts below it keep their own names.
+Environment=ROSTER_NAME=server-desk
 ExecStart=/home/agent/.local/bin/claude remote-control --name server-desk --spawn same-dir --permission-mode auto
 Restart=on-failure
 RestartSec=10

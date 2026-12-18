@@ -33,6 +33,8 @@ type State = {
   runsDir: string
   sessionId: string
   name: string
+  /** ROSTER_NAME in a session remote control spawned (a desk): its name, whatever Claude Code calls it. */
+  fixedName: string | null
   status: string
   isInteractive: boolean
   startedAt: number
@@ -449,7 +451,8 @@ async function refresh($: $, s: State, notify: boolean, fromTick = false): Promi
     const ids = card ? listFor(card, s.configDir, liveIds, s.isWin) : liveIds
     if (card && isCardLive(card, ids, now)) {
       const r = byId.get(card.sessionId)
-      peers.set(card.sessionId, { sessionId: card.sessionId, name: r?.name ?? card.name, status: r?.status ?? card.status, card })
+      // Each session writes its own name every tick; a desk's (ROSTER_NAME) differs from the session list.
+      peers.set(card.sessionId, { sessionId: card.sessionId, name: card.name || r?.name || card.sessionId.slice(0, 8), status: r?.status ?? card.status, card })
     } else if (isCardRemovable(card, e.mtimeMs, ids, now)) {
       await deleteFile($, s, path)
     }
@@ -461,6 +464,14 @@ async function refresh($: $, s: State, notify: boolean, fromTick = false): Promi
   }
 
   s.peers = [...peers.values()].sort((a, b) => a.name.localeCompare(b.name))
+  // A desk's fixed name is one session's: the one holding it keeps it, and other sessions the same server
+  // spawns keep their own. Two taking it at once: the one that started first keeps it.
+  if (s.fixedName) {
+    const fixed = s.fixedName
+    const isEarlier = (c: Card) => (Date.parse(c.startedAt) || 0) < s.startedAt || ((Date.parse(c.startedAt) || 0) === s.startedAt && c.sessionId < s.sessionId)
+    const isTaken = s.peers.some(p => p.card?.name === fixed && (s.name !== fixed || isEarlier(p.card)))
+    s.name = isTaken ? (own?.name ?? (s.name === fixed ? s.sessionId.slice(0, 8) : s.name)) : fixed
+  }
   const next = snapshot(s.peers)
   if (s.snap && notify) s.queue.push(...diffNotices(s.snap, next))
   s.snap = next
@@ -486,7 +497,7 @@ async function refreshMachine(
     if (card && now - (Date.parse(card.updatedAt) || 0) < HEARTBEAT_STALE_MS) fresh.add(card.sessionId)
     const ids = card ? listFor(card, s.configDir, liveIds, s.isWin) : liveIds
     if (card && isCardLive(card, ids, now)) {
-      mpeers.push({ sessionId: card.sessionId, name: byId.get(card.sessionId)?.name ?? card.name, card })
+      mpeers.push({ sessionId: card.sessionId, name: card.name || byId.get(card.sessionId)?.name || card.sessionId.slice(0, 8), card })
     } else if (isCardRemovable(card, e.mtimeMs, ids, now)) {
       // Only the session whose removal lands tells the line, so it hears once.
       if ((await removeOnce($, s, path)) && card) dead.push(card)
@@ -1002,6 +1013,21 @@ const HALL_TOOLS = [
   },
 ]
 
+/**
+ * ROSTER_NAME, honoured only in a session that remote control spawned (its command line carries --sdk-url):
+ * a desk's service sets it, and the workers, scripts and `claude -p` runs below the desk inherit it but
+ * keep their own names. Claude Code derives and retitles a desk's name; agents address a desk by its fixed one.
+ */
+async function fixedNameOf($: $, s: State): Promise<string | null> {
+  const name = (await $.env.get('ROSTER_NAME'))?.trim()
+  if (!name || s.isWin || !s.pid) return null
+  const r = await $.process.run(['ps', '-ww', '-o', 'args=', '-p', s.pid], { timeoutMs: 3_000 }).catch(() => null)
+  if (r?.exitCode !== 0) { $.ui.log(`roster: ROSTER_NAME is set, but this session's command line could not be read: it keeps its own name`); return null }
+  if (!/\s--sdk-url[\s=]/.test(r.stdout)) return null
+  if (!/^[A-Za-z0-9._-]{1,40}$/.test(name)) { $.ui.log(`roster: ROSTER_NAME "${name}" is not a name (letters, digits, . _ -, up to 40): it is ignored`); return null }
+  return name
+}
+
 async function homeOf($: $): Promise<{ isWin: boolean; home: string }> {
   const isWin = (await $.env.get('OS')) === 'Windows_NT'
   return { isWin, home: normPath((isWin ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '') }
@@ -1024,7 +1050,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
   const sessionId = await $.session.id()
   const s: State = {
     isWin, configDir, cwd: normPath(cwd), root, gitTop, isGit, liveDir, runsDir: `${liveDir}/runs`,
-    sessionId, name: sessionId.slice(0, 8), status: 'unknown', isInteractive, startedAt: await $.clock.now(),
+    sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, startedAt: await $.clock.now(),
     humanAt: null, ready: null, notes: [], edited: [], changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
     warnedShared: new Set(), paused: new Map(), tick: null,
@@ -1037,6 +1063,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
     user: (isWin ? await $.env.get('USERNAME') : await $.env.get('USER')) ?? '', looks: new Map(),
   }
   s.hall = hall
+  s.fixedName = await fixedNameOf($, s)
   // The machine's claim folder: the same order roster-hold reads it in.
   const envLockDir = await $.env.get('ROSTER_LOCK_DIR')
   const lockDir = envLockDir ? normPath(envLockDir) : parseConfig(await readText($, `${configDir}/roster.json`)).lockDir

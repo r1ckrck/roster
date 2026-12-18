@@ -48,7 +48,7 @@ One small JSON file per live agent, overwritten in place, never appended:
 }
 ```
 
-`humanAt` is when the session's human last typed, so a peer can judge whether a question will be answered. `status` and `name` come from Claude Code's own session list, so `/rename` shows up within half a minute.
+`humanAt` is when the session's human last typed, so a peer can judge whether a question will be answered. `status` and `name` come from Claude Code's own session list, so `/rename` shows up within half a minute. A session that `claude remote-control` spawned (a server's desk) takes `ROSTER_NAME` instead when it is set, and keeps it through Claude Code's retitles; sessions below it ignore it, and other sessions that server spawns keep their own names while the desk holds it.
 
 ## Shared resources
 
