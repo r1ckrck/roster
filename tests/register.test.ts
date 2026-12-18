@@ -857,7 +857,7 @@ test('a desk keeps ROSTER_NAME through a retitle; a session below it keeps its o
   const w = world(on, baseFiles(), '', { ROSTER_NAME: 'homelab-desk' })
   // A session remote control spawned: its command line carries --sdk-url.
   w.args = '/home/ai/.local/share/claude/versions/2.1.352 --print --sdk-url https://api.test/v1/code/sessions/cse_1 --input-format stream-json'
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   expect(own(w).name).toBe('homelab-desk')
   // Claude Code retitles it.
   w.files.set(`${SESSIONS}/1.json`, registry('me-1', 'Failing WD Red disk warranty check'))
@@ -874,7 +874,7 @@ test('a second session the desk\'s server spawns keeps its own name while the de
     [`${LIVE}/art-1.json`]: peerCard({ name: 'homelab-desk' }),
   }), '', { ROSTER_NAME: 'homelab-desk' })
   w.args = 'claude --print --sdk-url https://api.test/v1/code/sessions/cse_2'
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   expect(own(w).name).toBe('agent-me')
   // Its board shows the desk by the desk's own name, not the session list's.
   expect(JSON.stringify(await $.tool.call({ tool: 'mcp__roster__board' }))).toContain('homelab-desk')
@@ -884,7 +884,7 @@ test('ROSTER_NAME inherited by a worker or script below a desk is not its name',
   mock.clock(on, { now: T0 })
   const w = world(on, baseFiles(), '', { ROSTER_NAME: 'homelab-desk' })
   w.args = 'claude --remote-control --name srv-fix'
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   expect(own(w).name).toBe('agent-me')
 })
 
@@ -984,6 +984,31 @@ test('a hall message wakes an idle agent with a submitted prompt, a background c
   expect(sent.filter(m => m.to.includes('me-1')).map(m => m.text).join('\n')).toContain('Can you take the render?')
   await clock.advance(30_000)
   expect(h.acked).toEqual(['m-2'])
+})
+
+test('a hall message wakes an idle desk: remote control spawns it in print mode, not interactive', async ($, on) => {
+  if (WIN) return
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient, [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle') }))
+  w.args = 'claude --print --sdk-url https://api.test/v1/code/sessions/cse_1 --input-format stream-json'
+  const sent = captureSends(on)
+  const h = fakeHall(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  h.inbox.push(hallMessage('m-3', 'Is the desk there?'))
+  await clock.advance(30_000)
+  expect(sent.filter(m => m.to.includes('me-1')).map(m => m.text).join('\n')).toContain('Is the desk there?')
+})
+
+test('a plain claude -p run is not woken by a hall message', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient, [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle') }))
+  w.args = 'claude -p "summarise the logs"'
+  const sent = captureSends(on)
+  const h = fakeHall(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  h.inbox.push(hallMessage('m-4', 'Anyone?'))
+  await clock.advance(30_000)
+  expect(sent.filter(m => m.to.includes('me-1'))).toEqual([])
 })
 
 test('a send to an address with several sessions lists them; the session ends at hall when it closes', async ($, on) => {

@@ -176,7 +176,7 @@ Each session syncs every 30 s: it sends its card (the project card with its mach
 [reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", replyTo "m-1"]
 ```
 
-A busy agent gets it after its next tool call; an idle one is woken with it as a new prompt. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.
+A busy agent gets it after its next tool call; an idle one is woken with it as a new prompt, in an interactive session or one that remote control spawned (a desk), never in a `claude -p` run. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.
 
 **roster-pi** syncs the same way with the `pi` token, in Pi's interactive and RPC sessions only (never headless runs or subagents). A busy Pi session gets its messages when its run settles, as a new turn. A body over about 2K tokens goes to the session's spill folder, and the agent gets its first lines and the file's path. A `bash` command matching a one-at-a-time `machine` pattern (`run` patterns; from `~/.claude/roster.json` and the project's) takes the same claim in the same `lockDir` as roster, so Pi agents, Claude Code sessions and `roster-hold` exclude each other.
 

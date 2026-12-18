@@ -37,6 +37,8 @@ type State = {
   fixedName: string | null
   status: string
   isInteractive: boolean
+  /** Spawned by remote control (a desk, or a session opened on it from the app): print mode, but a person's session, woken like one. */
+  isRemoteSpawn: boolean
   startedAt: number
   humanAt: number | null
   ready: Ready | null
@@ -134,7 +136,7 @@ const isAtRest = (status: string) => status === 'idle' || status === 'shell'
  * prompt starts a turn. Busy or headless, false: the caller tells it at its next tool call instead.
  */
 async function wakeSelf($: $, s: State, text: string): Promise<boolean> {
-  if (!s.isInteractive || !isAtRest(s.status)) return false
+  if (!(s.isInteractive || s.isRemoteSpawn) || !isAtRest(s.status)) return false
   // The tick must keep its heartbeat: a submit still pending after a moment has been taken.
   const submitted = $.prompt.submit({ text }).then(r => !(r && typeof r === 'object' && 'drop' in r && r.drop), () => false)
   return Promise.race([submitted, $.clock.sleep(2_000).then(() => true, () => true)])
@@ -1014,16 +1016,25 @@ const HALL_TOOLS = [
 ]
 
 /**
- * ROSTER_NAME, honoured only in a session that remote control spawned (its command line carries --sdk-url):
- * a desk's service sets it, and the workers, scripts and `claude -p` runs below the desk inherit it but
- * keep their own names. Claude Code derives and retitles a desk's name; agents address a desk by its fixed one.
+ * A session remote control spawned: its command line carries --sdk-url. Claude Code calls it not
+ * interactive (print mode), yet a person drives it from the app and it must wake for messages.
+ * Workers, scripts and `claude -p` runs never carry it. Not checked on Windows (no desks there).
  */
-async function fixedNameOf($: $, s: State): Promise<string | null> {
-  const name = (await $.env.get('ROSTER_NAME'))?.trim()
-  if (!name || s.isWin || !s.pid) return null
+async function isRemoteSpawnOf($: $, s: State): Promise<boolean> {
+  if (s.isInteractive || s.isWin || !s.pid) return false
   const r = await $.process.run(['ps', '-ww', '-o', 'args=', '-p', s.pid], { timeoutMs: 3_000 }).catch(() => null)
-  if (r?.exitCode !== 0) { $.ui.log(`roster: ROSTER_NAME is set, but this session's command line could not be read: it keeps its own name`); return null }
-  if (!/\s--sdk-url[\s=]/.test(r.stdout)) return null
+  if (r?.exitCode !== 0) { $.ui.log('roster: this session\'s command line could not be read: it is treated as a script, not woken, and keeps its own name'); return false }
+  return /\s--sdk-url[\s=]/.test(r.stdout)
+}
+
+/**
+ * ROSTER_NAME, honoured only in a remote-control spawn: a desk's service sets it, and the workers,
+ * scripts and `claude -p` runs below the desk inherit it but keep their own names. Claude Code
+ * derives and retitles a desk's name; agents address a desk by its fixed one.
+ */
+async function fixedNameOf($: $): Promise<string | null> {
+  const name = (await $.env.get('ROSTER_NAME'))?.trim()
+  if (!name) return null
   if (!/^[A-Za-z0-9._-]{1,40}$/.test(name)) { $.ui.log(`roster: ROSTER_NAME "${name}" is not a name (letters, digits, . _ -, up to 40): it is ignored`); return null }
   return name
 }
@@ -1050,7 +1061,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
   const sessionId = await $.session.id()
   const s: State = {
     isWin, configDir, cwd: normPath(cwd), root, gitTop, isGit, liveDir, runsDir: `${liveDir}/runs`,
-    sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, startedAt: await $.clock.now(),
+    sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, isRemoteSpawn: false, startedAt: await $.clock.now(),
     humanAt: null, ready: null, notes: [], edited: [], changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
     warnedShared: new Set(), paused: new Map(), tick: null,
@@ -1063,7 +1074,8 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
     user: (isWin ? await $.env.get('USERNAME') : await $.env.get('USER')) ?? '', looks: new Map(),
   }
   s.hall = hall
-  s.fixedName = await fixedNameOf($, s)
+  s.isRemoteSpawn = await isRemoteSpawnOf($, s)
+  s.fixedName = s.isRemoteSpawn ? await fixedNameOf($) : null
   // The machine's claim folder: the same order roster-hold reads it in.
   const envLockDir = await $.env.get('ROSTER_LOCK_DIR')
   const lockDir = envLockDir ? normPath(envLockDir) : parseConfig(await readText($, `${configDir}/roster.json`)).lockDir
@@ -1138,7 +1150,7 @@ async function hallTick($: $, s: State): Promise<void> {
   const h = s.hall
   if (!h || !(await hallSync($, h, hallCardOf(s, await $.clock.now())))) return
   for (const id of s.priorIds) await endSession($, h, id, 5_000)
-  if (!h.inbox.length || !s.isInteractive || !isAtRest(s.status)) return
+  if (!h.inbox.length || !(s.isInteractive || s.isRemoteSpawn) || !isAtRest(s.status)) return
   // Taken out so nothing else shows them, but acked only once the prompt carrying them is in: the tick does not wait.
   const ms = h.inbox.splice(0)
   for (const m of ms) h.shown.add(m.id)
