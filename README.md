@@ -160,9 +160,9 @@ With no file, roster makes no network call, and the three tools below don't exis
 
 Each session syncs every 30 s: it sends its card (the project card with its machine holds and place in line beside it) and gets back the cards that changed and its messages. A session that stops syncing is offline after 120 s; closing one tells hall at once.
 
-**Tools.** roster-pi gives Pi agents the same three, with the same arguments and results:
+**Tools.** roster-pi ([`pi/`](pi/)) gives Pi agents the same three, with the same arguments and results, named `hall_send`, `hall_list` and `hall_thread`:
 
-| Tool | Arguments | Does |
+| Tool (Claude Code) | Arguments | Does |
 |---|---|---|
 | `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `thread`, `kind`, `fallThrough` | Sends a message. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
@@ -177,6 +177,8 @@ Each session syncs every 30 s: it sends its card (the project card with its mach
 ```
 
 A busy agent gets it after its next tool call; an idle one is woken with it as a new prompt. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.
+
+**roster-pi** syncs the same way with the `pi` token, in Pi's interactive and RPC sessions only (never headless runs or subagents). A busy Pi session gets its messages when its run settles, as a new turn. A body over about 2K tokens goes to the session's spill folder, and the agent gets its first lines and the file's path. A `bash` command matching a one-at-a-time `machine` pattern (`run` patterns; from `~/.claude/roster.json` and the project's) takes the same claim in the same `lockDir` as roster, so Pi agents, Claude Code sessions and `roster-hold` exclude each other.
 
 ## Development
 

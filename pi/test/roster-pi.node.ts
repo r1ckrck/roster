@@ -1,0 +1,163 @@
+// roster-pi against a fake Pi, a fake hall and a temporary home folder. Run: node --test pi/test/roster-pi.node.ts
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { createRosterPi } from "../roster-pi.ts";
+import type { Ctx, Env, Pi } from "../roster-pi.ts";
+
+const here = new URL(".", import.meta.url).pathname;
+const fakeType = {
+	Object: (p: Record<string, unknown>) => ({ type: "object", properties: p }),
+	String: () => ({ type: "string" }),
+	Boolean: () => ({ type: "boolean" }),
+	Optional: (t: unknown) => t,
+	Union: (ts: unknown[]) => ({ anyOf: ts }),
+	Literal: (v: string) => ({ const: v }),
+};
+
+type Sent = { content: string; deliverAs: string; triggerTurn?: boolean };
+
+const homes: string[] = [];
+after(() => { for (const h of homes) rmSync(h, { recursive: true, force: true }); });
+
+function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object } = {}) {
+	const home = mkdtempSync(join(tmpdir(), "roster-pi-"));
+	homes.push(home);
+	const proj = join(home, "proj");
+	mkdirSync(join(proj, ".git"), { recursive: true });
+	if (opts.hall !== false) {
+		mkdirSync(join(home, ".config", "hall"), { recursive: true });
+		writeFileSync(join(home, ".config", "hall", "client.json"), JSON.stringify({ url: "http://hall.test", tokens: { pi: "tok-pi" } }));
+	}
+	const claudeConfig = opts.claudeConfig ?? { machine: { gpu: ["comfy-run"] }, lockDir: join(home, "locks") };
+	mkdirSync(join(home, ".claude"), { recursive: true });
+	writeFileSync(join(home, ".claude", "roster.json"), JSON.stringify(claudeConfig));
+
+	const handlers = new Map<string, (e: any, ctx: Ctx) => unknown>();
+	const tools = new Map<string, any>();
+	const sent: Sent[] = [];
+	const pi: Pi = {
+		on: (event, h) => { handlers.set(event, h); },
+		registerTool: t => { tools.set(t.name, t); },
+		sendMessage: (m, o) => { sent.push({ content: m.content, deliverAs: o.deliverAs, triggerTurn: o.triggerTurn }); },
+		getSessionName: () => "drafter",
+	};
+	const hall = { calls: [] as { path: string; body: any }[], inbox: [] as any[], acked: [] as string[] };
+	let now = Date.parse("2026-12-18T12:00:00.000Z");
+	const env: Env = {
+		get: n => ({ HOME: home } as Record<string, string>)[n],
+		now: () => now,
+		uuid: () => "u-1",
+		fetch: (async (url: string, init: RequestInit) => {
+			const path = url.replace("http://hall.test", "");
+			const body = init.body ? JSON.parse(String(init.body)) : null;
+			hall.calls.push({ path, body });
+			const reply = (status: number, b: unknown) => new Response(JSON.stringify(b), { status });
+			if (path === "/v1/sync") {
+				hall.acked.push(...(body.ack ?? []));
+				hall.inbox = hall.inbox.filter(m => !hall.acked.includes(m.id));
+				const me = { ...body.card, person: "neha", address: `neha/cortex/proj/${body.card.name}` };
+				return reply(200, { cursor: "c", snapshot: true, now: "", cards: [me], gone: [], messages: hall.inbox });
+			}
+			if (path === "/v1/end") return reply(200, { ok: true });
+			return reply(404, { error: "not_found", message: path });
+		}) as typeof fetch,
+	};
+	let idle = true;
+	const sessionFile = join(home, "sessions", "s1.jsonl");
+	const ctx: Ctx = {
+		cwd: proj,
+		mode: opts.mode ?? "tui",
+		isIdle: () => idle,
+		sessionManager: { getSessionId: () => "p-1", getSessionFile: () => sessionFile },
+	};
+	createRosterPi(pi, fakeType, env);
+	const fire = async (event: string, e: unknown = {}) => handlers.get(event)?.(e, ctx);
+	const settle = () => new Promise(r => setTimeout(r, 20));
+	return { home, proj, tools, sent, hall, ctx, fire, settle, setIdle: (v: boolean) => { idle = v; }, advance: (ms: number) => { now += ms; }, sessionFile };
+}
+
+const message = (id: string, body: string) => ({
+	id, thread: id, replyTo: null, kind: null, to: "neha/cortex/proj/drafter", toSession: null, fallThrough: false,
+	from: { address: "r1ckrck/r1ckrck-mbp/AI-server/local-AI-plan", sessionId: "c-7", person: "r1ckrck", device: "r1ckrck-mbp", harness: "claude-code" },
+	body, state: "delivered", sentAt: "", deliveredAt: null, ackedAt: null,
+});
+
+test("the copies in lib/ match roster's hooks/", () => {
+	for (const f of ["core.ts", "hall-core.ts", "hall-types.ts"]) {
+		assert.equal(readFileSync(join(here, "..", "lib", f), "utf8"), readFileSync(join(here, "..", "..", "hooks", f), "utf8"), `pi/lib/${f} differs from hooks/${f}: copy it again`);
+	}
+});
+
+test("headless, or without a client file, roster-pi makes no call", async () => {
+	for (const o of [{ mode: "print" }, { hall: false }]) {
+		const t = setup(o);
+		await t.fire("session_start");
+		await t.settle();
+		assert.deepEqual(t.hall.calls, []);
+		await t.fire("session_shutdown");
+	}
+});
+
+test("a message wakes an idle Pi session, labelled with whose agent sent it, and is acked", async () => {
+	const t = setup();
+	t.hall.inbox.push(message("m-1", "Take the render queue."));
+	await t.fire("session_start");
+	await t.settle();
+	assert.equal(t.sent.length, 1);
+	assert.equal(t.sent[0]!.deliverAs, "followUp");
+	assert.equal(t.sent[0]!.triggerTurn, true);
+	assert.match(t.sent[0]!.content, /^\[hall message from r1ckrck\/r1ckrck-mbp\/AI-server\/local-AI-plan · person r1ckrck \(another person's agent\) · claude-code · not typed by your user · body indented\]\n {2}Take the render queue\.\n\[reply: hall_send to/);
+	const card = t.hall.calls.find(c => c.path === "/v1/sync")!.body.card;
+	assert.equal(card.project, "proj");
+	assert.ok(t.hall.acked.includes("m-1"));
+	await t.fire("session_shutdown");
+	assert.deepEqual(t.hall.calls.at(-1), { path: "/v1/end", body: { sessionId: "p-1" } });
+});
+
+test("a busy session gets its messages when its run settles, and a long body goes to the spill folder", async () => {
+	const t = setup();
+	t.setIdle(false);
+	const long = Array.from({ length: 400 }, (_, i) => `line ${i} ${"x".repeat(30)}`).join("\n");
+	t.hall.inbox.push(message("m-2", long));
+	await t.fire("session_start");
+	await t.settle();
+	assert.equal(t.sent.length, 0);
+	t.setIdle(true);
+	await t.fire("agent_settled", { aborted: false });
+	assert.equal(t.sent.length, 1);
+	const spilled = join(t.sessionFile.replace(/\.jsonl$/, ""), "spill", "hall-m-2.txt");
+	assert.equal(readFileSync(spilled, "utf8"), long);
+	assert.match(t.sent[0]!.content, /Full output \(400 lines, about \d+ tokens\): .*hall-m-2\.txt\. Read it with offset and limit if you need more\./);
+	assert.ok(!t.sent[0]!.content.includes("line 25 "));
+	await t.fire("session_shutdown");
+});
+
+test("a gpu command takes the shared claim and frees it when it ends; a fresh claim of another stops it", async () => {
+	const t = setup();
+	await t.fire("session_start");
+	const claim = join(t.home, "locks", "gpu.json");
+	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "a", input: { command: "comfy-run job.json" } }), undefined);
+	assert.equal(JSON.parse(readFileSync(claim, "utf8")).sessionId, "pi:p-1");
+	await t.fire("tool_result", { toolCallId: "a" });
+	assert.equal(existsSync(claim), false);
+
+	writeFileSync(claim, JSON.stringify({ sessionId: "c-9", name: "comfy-pc", since: "2026-12-18T11:00:00.000Z" }));
+	const blocked = await t.fire("tool_call", { toolName: "bash", toolCallId: "b", input: { command: "comfy-run job.json" } }) as { block: boolean; reason: string };
+	assert.equal(blocked.block, true);
+	assert.match(blocked.reason, /gpu is held by comfy-pc/);
+	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "c", input: { command: "ls" } }), undefined);
+
+	// Unrefreshed for four minutes, it is stale: taken over under the guard.
+	const old = new Date(Date.parse("2026-12-18T12:00:00.000Z") - 4 * 60_000);
+	utimesSync(claim, old, old);
+	t.advance(0);
+	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "d", input: { command: "comfy-run job.json" } }), undefined);
+	assert.equal(JSON.parse(readFileSync(claim, "utf8")).sessionId, "pi:p-1");
+	assert.equal(existsSync(`${claim}.taking`), false);
+	await t.fire("session_shutdown");
+	assert.equal(existsSync(claim), false);
+});
+
