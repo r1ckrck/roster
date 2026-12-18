@@ -11,7 +11,7 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
@@ -90,7 +90,7 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
     if (cmd === 'git' && sub === 'check-ignore') return done(0)
     if (cmd === 'powershell') { w.files.delete(norm(e.init?.env?.ROSTER_PATH ?? '')); return done(0) }
     if (cmd === 'rm') { w.files.delete(norm(e.argv[2] ?? '')); return done(0) }
-    if (cmd === 'hostname') return done(0, 'testhost.local\n')
+    if (cmd === 'hostname') { w.toolsAtHostname ??= [...w.tools]; return done(0, 'testhost.local\n') }
     if (cmd === 'ps') return done(w.alive.has(Number(e.argv[2])) ? 0 : 1)
     return done(1)
   })
@@ -892,6 +892,14 @@ const hallMessage = (id: string, body: string) => ({
   id, thread: id, replyTo: null, kind: null, to: 'r1ckrck/r1ckrck-mbp/proj/agent-me', toSession: null, fallThrough: false,
   from: { address: 'neha/neha-mac/notes/scribe', sessionId: 'n-9', person: 'neha', device: 'neha-mac', harness: 'pi' },
   body, state: 'delivered', sentAt: '', deliveredAt: null, ackedAt: null,
+})
+
+test('every tool is registered before start-up work: remote control fixes a session\'s tool list early', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  fakeHall(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect(w.toolsAtHostname).toEqual(['board', 'hold', 'release', 'update', 'wait', 'send', 'list', 'thread'])
 })
 
 test('without a hall client file, roster registers no hall tools and makes no call', async ($, on) => {

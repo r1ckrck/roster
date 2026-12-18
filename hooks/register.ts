@@ -1000,9 +1000,13 @@ const HALL_TOOLS = [
   },
 ]
 
-async function start($: $, cwd: string, isInteractive: boolean): Promise<State> {
+async function homeOf($: $): Promise<{ isWin: boolean; home: string }> {
   const isWin = (await $.env.get('OS')) === 'Windows_NT'
-  const home = normPath((isWin ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '')
+  return { isWin, home: normPath((isWin ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '') }
+}
+
+async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | null): Promise<State> {
+  const { isWin, home } = await homeOf($)
   const configDir = normPath((await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`)
   const repo = await $.session.repo().catch(() => null)
   const root = normPath(repo?.root ?? (await $.session.root()))
@@ -1030,7 +1034,7 @@ async function start($: $, cwd: string, isInteractive: boolean): Promise<State> 
     host: shortHost((await $.process.run(['hostname'], { timeoutMs: 3_000 }).catch(() => null))?.stdout ?? ''),
     user: (isWin ? await $.env.get('USERNAME') : await $.env.get('USER')) ?? '', looks: new Map(),
   }
-  s.hall = await openHall($, home)
+  s.hall = hall
   // The machine's claim folder: the same order roster-hold reads it in.
   const envLockDir = await $.env.get('ROSTER_LOCK_DIR')
   const lockDir = envLockDir ? normPath(envLockDir) : parseConfig(await readText($, `${configDir}/roster.json`)).lockDir
@@ -1159,13 +1163,14 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       S?.tick?.cancel()
-      const s = await start($, e.cwd, e.isInteractive !== false)
+      S = null
+      // Tools first, before any slow start-up work: a session that remote control connects to claude.ai
+      // fixes its tool list early, and tools registered after that never reach the model.
+      const hall = await openHall($, (await homeOf($)).home)
+      for (const t of hall ? [...TOOLS, ...HALL_TOOLS] : TOOLS) await $.tool.register(t)
+      const s = await start($, e.cwd, e.isInteractive !== false, hall)
       S = s
-      for (const t of TOOLS) await $.tool.register(t)
-      if (s.hall) {
-        for (const t of HALL_TOOLS) await $.tool.register(t)
-        void checkApi($, s.hall).then(() => hallTick($, s)).catch(() => {})
-      }
+      if (s.hall) void checkApi($, s.hall).then(() => hallTick($, s)).catch(() => {})
       await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free gpu" frees a machine resource.' })
       s.tick = $.clock.every(TICK_MS, () => { void tick($, s).catch(() => {}) })
       await checkIgnored($, s)
@@ -1229,7 +1234,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const s = S
-    if (!s) return next(e)
+    if (!s) return e.tool.startsWith('mcp__roster__') ? { result: 'roster is still starting, or could not start in this session: try again in a few seconds.' } : next(e)
 
     if (e.tool.startsWith('mcp__roster__')) {
       return { result: await answerTool($, s, e.tool, e as unknown as Record<string, unknown>, next.signal) }
