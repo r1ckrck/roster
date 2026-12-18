@@ -288,10 +288,7 @@ async function claimLock($: $, s: State, resource: string): Promise<Lock | null>
     const owner = parseLock(await readText($, path))
     if (owner?.sessionId === s.sessionId) { s.locks.set(resource, stat.version ?? -1); return null }
     if (!isLockStale(owner, stat.mtimeMs, s.liveIds, s.freshCards, s.freed[resource], now)) return owner ?? unknown(now)
-    const isGone = stat.version === undefined
-      ? await $.fs.remove(path).then(() => true, () => false)
-      : (await $.fs.remove(path, { ifVersion: stat.version }).catch(() => null))?.isDeleted === true
-    if (!isGone) return owner ?? unknown(now)
+    if (!(await takeOver($, s, path, (o, m) => isLockStale(o, m, s.liveIds, s.freshCards, s.freed[resource], now)))) return owner ?? unknown(now)
   }
   return unknown(await $.clock.now())
 }
@@ -304,6 +301,48 @@ async function removeClaim($: $, path: string, version: number | undefined): Pro
 async function waitHint($: $, s: State, resource: string): Promise<string> {
   const owner = parseLock(await readText($, lockPath(s, resource)))
   return owner?.sessionId && owner.sessionId !== s.sessionId ? ` ${backgroundWaitHint(lockPath(s, resource), owner.sessionId)}` : ''
+}
+
+/** A takeover guard left by a taker that crashed is cleared after this long. */
+const GUARD_STALE_MS = 30_000
+
+/**
+ * Clears a stale claim. Takers take turns through `<claim>.taking`, made by exclusive create (as roster-hold
+ * and roster-pi do), and remove the claim only after reading it again, still stale, under the guard. A holder
+ * creates without the guard, so the claim is never missing while a live one exists.
+ */
+async function takeOver($: $, s: State, path: string, isStale: (owner: Lock | null, mtimeMs: number) => boolean): Promise<boolean> {
+  const guard = `${path}.taking`
+  const made = await $.fs.write(guard, s.sessionId, { ifVersion: 0 }).catch(() => null)
+  if (!made?.isSet) {
+    const g = await $.fs.stat(guard).catch(() => null)
+    if (g && (await $.clock.now()) - g.mtimeMs > GUARD_STALE_MS) await $.fs.remove(guard).catch(() => {})
+    return false
+  }
+  try {
+    const stat = await $.fs.stat(path).catch(() => null)
+    if (!stat) return true
+    if (!isStale(parseLock(await readText($, path)), stat.mtimeMs)) return false
+    await $.fs.remove(path).catch(() => {})
+    return true
+  } finally {
+    await $.fs.remove(guard).catch(() => {})
+  }
+}
+
+/** Rewrites this session's claims as they stand, so other users and harnesses see them live. */
+async function refreshClaims($: $, s: State): Promise<void> {
+  for (const [resource, version] of [...s.locks]) {
+    const path = lockPath(s, resource)
+    const text = await readText($, path)
+    if (parseLock(text ?? '')?.sessionId !== s.sessionId || !text) continue
+    if (version < 0) continue  // no versions: a plain write could bring back a claim just released
+    const r = await $.fs.write(path, text, { ifVersion: version }).catch(() => null)
+    if (!r?.isSet) continue
+    // Released while this ran: the release's remove missed the new version, so remove it here.
+    if (s.locks.has(resource)) s.locks.set(resource, r.version)
+    else await $.fs.remove(path, { ifVersion: r.version }).catch(() => {})
+  }
 }
 
 /** Another live session's claim on a resource, if any. */
@@ -421,13 +460,14 @@ async function refreshMachine(
   let claims: Awaited<ReturnType<$['fs']['list']>> = []
   try { claims = await $.fs.list(s.lockDir) } catch { claims = [] }
   for (const e of claims) {
-    if (e.kind !== 'file' || !e.name.endsWith('.json')) continue
+    if (e.kind !== 'file' || !e.name.endsWith('.json')) continue  // not `.taking` guards
     const path = `${s.lockDir}/${e.name}`
     const stat = await $.fs.stat(path).catch(() => null)
     if (!stat) continue
     const owner = parseLock(await readText($, path))
     if (owner?.sessionId === s.sessionId) continue
-    if (isLockStale(owner, stat.mtimeMs, liveIds, fresh, s.freed[e.name.slice(0, -5)], now)) await removeClaim($, path, stat.version)
+    const isStale = (o: Lock | null, m: number) => isLockStale(o, m, liveIds, fresh, s.freed[e.name.slice(0, -5)], now)
+    if (isStale(owner, stat.mtimeMs)) await takeOver($, s, path, isStale)
   }
 
   for (const card of dead) {
@@ -949,6 +989,10 @@ async function start($: $, cwd: string, isInteractive: boolean): Promise<State> 
     machineWritten: false, nudged: new Set(), hall: null,
   }
   s.hall = await openHall($, home)
+  // The machine's claim folder: the same order roster-hold reads it in.
+  const envLockDir = await $.env.get('ROSTER_LOCK_DIR')
+  const lockDir = envLockDir ? normPath(envLockDir) : parseConfig(await readText($, `${configDir}/roster.json`)).lockDir
+  if (lockDir) s.lockDir = lockDir
 
   // A reload of the module keeps the cards: pick up where it was.
   const prior = parseCard((await readText($, `${liveDir}/${sessionId}.json`)) ?? '')
@@ -1032,6 +1076,8 @@ async function hallTick($: $, s: State): Promise<void> {
 async function tick($: $, s: State): Promise<void> {
   if (S !== s || s.ticking) return
   s.ticking = true
+  // First and on its own: a claim not refreshed for three minutes is taken over by other users.
+  await refreshClaims($, s).catch(() => {})
   try {
     s.config = await readConfig($, s)
     await refresh($, s, true, true)

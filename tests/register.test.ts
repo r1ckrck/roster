@@ -11,14 +11,14 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[] }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; mtimes: Map<string, number>; writes: string[] }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
 function world(on: On, files: Record<string, string>, dirty = ''): World {
-  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [] }
+  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [] }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
   let seq = 1
@@ -40,6 +40,7 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
   })
   on('fs.write', ($, e) => {
     const k = norm(e.path)
+    w.writes.push(k)
     if (e.ifVersion !== undefined) {
       const at = versionOf(k)
       if (at !== e.ifVersion) return { value: { isSet: false, version: at } }
@@ -61,7 +62,7 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
   on('fs.stat', ($, e) => {
     const k = norm(e.path)
     if (!w.files.has(k)) throw new Error(`stat failed: ENOENT`)
-    return { value: { kind: 'file' as const, size: 1, mtimeMs: T0 - 3_600_000, isLink: false, version: versionOf(k) } }
+    return { value: { kind: 'file' as const, size: 1, mtimeMs: w.mtimes.get(k) ?? T0 - 3_600_000, isLink: false, version: versionOf(k) } }
   })
   on('fs.rename', ($, e) => {
     const from = norm(e.from)
@@ -78,7 +79,7 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
     const dir = norm(e.path).replace(/\/$/, '') + '/'
     const names = [...w.files.keys()].filter(k => k.startsWith(dir) && !k.slice(dir.length).includes('/'))
     if (!names.length) throw new Error(`ENOENT ${e.path}`)
-    return { value: names.map(k => ({ name: k.slice(dir.length), kind: 'file' as const, size: 1, mtimeMs: T0 - 3_600_000, isLink: false })) }
+    return { value: names.map(k => ({ name: k.slice(dir.length), kind: 'file' as const, size: 1, mtimeMs: w.mtimes.get(k) ?? T0 - 3_600_000, isLink: false })) }
   })
   on('process.run', ($, e) => {
     w.ran.push([...e.argv])
@@ -979,4 +980,61 @@ test('a message hall hands back after it was shown is acked again, not shown aga
   expect(h.acked).toContain('m-4')
   const again = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
   expect((again.context ?? []).join('\n').includes('Once only')).toBe(false)
+})
+
+// ---------- one claim folder for the whole machine ----------
+
+const SHARED_LOCKS = WIN ? 'D:/appdata/roster/locks' : '/data/appdata/roster/locks'
+
+test('lockDir in the user file puts the claims in the machine-wide folder, refreshed every tick', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }) }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  const claim = `${SHARED_LOCKS}/gpu.json`
+  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('me-1')
+  expect(w.files.has(`${HOME}/.claude/roster/locks/gpu.json`)).toBe(false)
+  const before = w.files.get(claim)
+  const writes = w.writes.filter(k => k === claim).length
+  await clock.advance(30_000)
+  // Rewritten as it stands: the same owner and since, which another user's session reads as live.
+  expect(w.writes.filter(k => k === claim).length).toBe(writes + 1)
+  expect(w.files.get(claim)).toBe(before)
+})
+
+test('a claim from another user or a roster-hold process stands while its file is fresh, and is taken over once it is not', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const claim = `${SHARED_LOCKS}/gpu.json`
+  const other = JSON.stringify({ sessionId: 'process:cortex:812', name: 'roster-hold cortex-profile', since: new Date(T0 - 40 * 60_000).toISOString() })
+  const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }), [claim]: other }))
+  w.mtimes.set(claim, T0 - 20_000)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const held = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(held.result)).toContain('gpu was just taken by roster-hold cortex-profile')
+  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('process:cortex:812')
+  // Its process stopped refreshing it: four minutes on, it is stale and taken over.
+  await clock.advance(4 * 60_000)
+  const again = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(again.result)).toContain('you hold gpu')
+  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('me-1')
+})
+
+test('a takeover in progress elsewhere keeps others off the stale claim; a guard left by a crashed taker is cleared', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const claim = `${SHARED_LOCKS}/gpu.json`
+  const stale = JSON.stringify({ sessionId: 'gone-1', name: 'crashed', since: new Date(T0 - 40 * 60_000).toISOString() })
+  const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }), [claim]: stale, [`${claim}.taking`]: 'other-taker' }))
+  w.mtimes.set(`${claim}.taking`, T0 - 5_000)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const held = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(held.result)).toContain('was just taken by crashed')
+  expect(w.files.has(claim)).toBe(true)
+  // The other taker crashed: its guard ages out, is cleared, and the next try takes the claim.
+  w.mtimes.set(`${claim}.taking`, T0 - 60_000)
+  await clock.advance(1_000)
+  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  const again = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(again.result)).toContain('hold gpu')
+  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('me-1')
+  expect(w.files.has(`${claim}.taking`)).toBe(false)
 })

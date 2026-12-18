@@ -96,7 +96,13 @@ export type Machine = { desk: string; workers: string; about: string }
  */
 export type MachineResource = { shared?: boolean; run: string[]; start: string[]; stop: string[] }
 
-export type Config = { holds: Record<string, string[]>; machines: Machine[]; machine: Record<string, MachineResource> }
+export type Config = {
+  holds: Record<string, string[]>
+  machines: Machine[]
+  machine: Record<string, MachineResource>
+  /** The machine's claim folder, shared by every user and harness on it; the user's file alone sets it. */
+  lockDir?: string
+}
 
 /** Known without config: one program at a time on the GPU; RAM and CPU are shared by nature. */
 export const BUILTIN_MACHINE: Readonly<Record<string, MachineResource>> = {
@@ -233,7 +239,9 @@ export function parseConfig(text: string | undefined): Config {
       })
     }
   }
-  return { holds, machines, machine }
+  const lockDir = (raw as { lockDir?: unknown })?.lockDir
+  const isAbsolute = typeof lockDir === 'string' && /^(\/|[A-Za-z]:[\\/])/.test(lockDir)
+  return { holds, machines, machine, ...(isAbsolute ? { lockDir: normPath(lockDir) } : {}) }
 }
 
 const union = (a: readonly string[], b: readonly string[]) => [...new Set([...a, ...b])]
@@ -265,7 +273,7 @@ export function mergeConfig(user: Config, project: Config): Config {
     if (m) machine[r.toLowerCase()] = { ...m, run: union(m.run, patterns) }
     else holds[r] = patterns
   }
-  return { holds, machines: project.machines.length ? project.machines : user.machines, machine }
+  return { holds, machines: project.machines.length ? project.machines : user.machines, machine, ...(user.lockDir ? { lockDir: user.lockDir } : {}) }
 }
 
 export const isMachineResource = (config: Config, resource: string) => Object.hasOwn(config.machine, resource)
@@ -757,9 +765,11 @@ export function parseLock(text: string | undefined): Lock | null {
 
 /**
  * Whether a claim can be taken over: the person freed the resource after it
- * was made, or its owner is gone by two signs: missing from the session list
- * (when it can be read), and with no machine card written in the last few
- * minutes; never within the grace a new claim gets before its card is written.
+ * was made, or its owner is gone by three signs: missing from the session list
+ * (when it can be read), no machine card written in the last few minutes, and
+ * the claim file itself not refreshed in as long (its owner rewrites it every
+ * tick; another OS user's session, or a roster-hold process, shows only that);
+ * never within the grace a new claim gets before its card is written.
  * An unreadable claim past the grace is stale too.
  */
 export function isLockStale(
@@ -770,7 +780,7 @@ export function isLockStale(
   const at = Date.parse(lock.since) || 0
   if (freedAt !== undefined && at <= (Date.parse(freedAt) || 0)) return true
   if (now - at < LIVE_GRACE_MS) return false
-  return !liveIds?.has(lock.sessionId) && !freshCards.has(lock.sessionId)
+  return !liveIds?.has(lock.sessionId) && !freshCards.has(lock.sessionId) && now - mtimeMs >= HEARTBEAT_STALE_MS
 }
 
 export function sharedNote(holders: readonly MachineHolder[], now: number): string {

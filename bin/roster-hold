@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# roster-hold: take a one-at-a-time machine resource (such as gpu) from a script, through the same
+# claim file roster's sessions use, so a script and an agent never both hold it.
+#
+#   roster-hold <resource> [--note TEXT] [--wait SECONDS] -- <command...>
+#       Takes the resource, runs the command, frees it when the command ends (or is killed).
+#   roster-hold take <resource> [--pid PID] [--note TEXT] [--wait SECONDS]
+#       Takes it and keeps it while process PID runs (default: the calling shell), for a hold that
+#       outlives one command, such as a serving profile; free it with `roster-hold release`.
+#   roster-hold release <resource>
+#       Frees a hold this host's roster-hold took.
+#
+# Exit codes: 0 taken (or released, or the command's own code), 3 held by someone else, 2 usage.
+# The claim folder: --dir, else $ROSTER_LOCK_DIR, else "lockDir" in the user's roster.json, else
+# ~/.claude/roster/locks. A claim stays live while its file is refreshed (every 30 s here); one left
+# unrefreshed for 3 minutes is stale, and roster takes it over.
+set -u
+
+die() { echo "roster-hold: $*" >&2; exit 2; }
+
+# Internal: refresh a claim while its process runs and the claim is still its own. touch -c never
+# recreates a claim that was freed meanwhile.
+if [ "${1:-}" = __beat ]; then
+  while ps -p "$4" >/dev/null 2>&1 && grep -q "\"$3\"" "$2" 2>/dev/null; do
+    touch -c "$2"; sleep 30
+  done
+  exit 0
+fi
+
+dir=""
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) dir="${2:-}"; shift 2 ;;
+    --) args+=("$@"); break ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+
+if [ -z "$dir" ]; then dir="${ROSTER_LOCK_DIR:-}"; fi
+if [ -z "$dir" ]; then
+  cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/roster.json"
+  [ -f "$cfg" ] && dir=$(sed -n 's/.*"lockDir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | head -1)
+fi
+[ -n "$dir" ] || dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/roster/locks"
+
+mode=run
+case "${1:-}" in
+  take|release) mode="$1"; shift ;;
+  ""|-h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+resource="${1:-}"; shift || true
+[[ "$resource" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || die "name the resource, such as gpu"
+resource=$(printf '%s' "$resource" | tr '[:upper:]' '[:lower:]')
+
+note="" wait_s=0 pid=$PPID
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --note) note="${2:-}"; shift 2 ;;
+    --wait) wait_s="${2:-0}"; shift 2 ;;
+    --pid) pid="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) [ "$mode" = run ] && break; die "unknown option $1" ;;
+  esac
+done
+[ "$mode" != run ] || [ $# -gt 0 ] || die "give the command after --"
+
+host=$(hostname -s 2>/dev/null || hostname)
+path="$dir/$resource.json"
+owner_prefix="process:$host:"
+
+holder() { sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$path" 2>/dev/null | head -1; }
+owner_of() { sed -n 's/.*"sessionId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$path" 2>/dev/null | head -1; }
+age_of() { echo $(( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || date +%s) )); }
+# ps answers for any user's process; kill -0 fails for another user's live one as for a dead one.
+alive() { ps -p "$1" >/dev/null 2>&1; }
+is_mine() { [ "$(ps -o user= -p "$1" 2>/dev/null | tr -d ' ')" = "$(id -un)" ]; }
+
+if [ "$mode" = release ]; then
+  owner=$(owner_of)
+  [ -n "$owner" ] || exit 0
+  opid=${owner#"$owner_prefix"}
+  if [ "$opid" = "$owner" ] || { alive "$opid" && ! is_mine "$opid"; }; then
+    echo "roster-hold: $resource is held by $(holder), not by your roster-hold on $host" >&2; exit 3
+  fi
+  rm -f "$path"
+  exit 0
+fi
+
+# Stale: not refreshed for 3 minutes, or held by a roster-hold of this host whose process is gone.
+is_stale() {
+  [ -e "$path" ] || return 1
+  [ "$(age_of "$path")" -ge 180 ] && return 0
+  local o; o=$(owner_of)
+  [ "${o#"$owner_prefix"}" != "$o" ] && ! alive "${o#"$owner_prefix"}"
+}
+
+# Takers take turns through "<claim>.taking", the same guard roster and roster-pi use, and remove a claim
+# only after finding it stale again under the guard.
+take_over() {
+  local guard="$path.taking"
+  if ! ( set -o noclobber; printf '%s\n' "$$" > "$guard" ) 2>/dev/null; then
+    [ "$(age_of "$guard")" -gt 30 ] && rm -f "$guard"
+    return 0
+  fi
+  is_stale && rm -f "$path"
+  rm -f "$guard"
+}
+
+# Now, to the next whole second: a /roster free made before this claim must not cancel it.
+since() {
+  local t=$(( $(date +%s) + 1 ))
+  { date -u -r "$t" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d "@$t" +%Y-%m-%dT%H:%M:%S; } | sed 's/$/.000Z/'
+}
+
+[ "$mode" = take ] || pid=$$
+owner="$owner_prefix$pid"
+label="roster-hold ${note:-${*:-$resource}}"
+label=$(printf '%s' "$label" | tr -d '"\\' | cut -c1-80)
+mkdir -p "$dir" 2>/dev/null
+
+deadline=$(( $(date +%s) + wait_s ))
+while :; do
+  is_stale && take_over
+  body=$(printf '{"sessionId":"%s","name":"%s","since":"%s"}' "$owner" "$label" "$(since)")
+  if ( set -o noclobber; printf '%s\n' "$body" > "$path" ) 2>/dev/null; then break; fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    echo "roster-hold: $resource is held by $(holder) (claim refreshed $(age_of "$path")s ago). Wait with --wait, or if it is stuck, free it with /roster free $resource in Claude Code." >&2
+    exit 3
+  fi
+  sleep 5
+done
+
+if [ "$mode" = take ]; then
+  # Detached, so it outlives the shell that ran take, until the process it holds for ends.
+  if command -v setsid >/dev/null 2>&1; then setsid nohup "$0" __beat "$path" "$owner" "$pid" </dev/null >/dev/null 2>&1 &
+  else nohup "$0" __beat "$path" "$owner" "$pid" </dev/null >/dev/null 2>&1 &
+  fi
+  exit 0
+fi
+
+"$0" __beat "$path" "$owner" "$pid" </dev/null >/dev/null 2>&1 &
+hb=$!
+release() { kill "$hb" 2>/dev/null; [ "$(owner_of)" = "$owner" ] && rm -f "$path"; }
+trap 'release; exit 130' INT
+trap 'release; exit 143' TERM
+"$@"
+code=$?
+release
+exit $code

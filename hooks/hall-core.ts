@@ -12,11 +12,11 @@ const MAX_BODY = 64 * 1024
 export type HallClient = { url: string; token: string }
 
 /** `client.json` as written: `{ url, tokens: { "claude-code": "…" } }`; null when this harness has no token. */
-export function parseClient(text: string | undefined): HallClient | null {
+export function parseClient(text: string | undefined, harness = HALL_HARNESS): HallClient | null {
   if (!text) return null
   try {
     const c = JSON.parse(text) as { url?: unknown; tokens?: Record<string, unknown> }
-    const token = c.tokens?.[HALL_HARNESS]
+    const token = c.tokens?.[harness]
     if (typeof c.url !== 'string' || !/^https?:\/\//.test(c.url) || typeof token !== 'string' || !token) return null
     return { url: c.url.replace(/\/+$/, ''), token }
   } catch {
@@ -66,17 +66,17 @@ export function applySync(view: View, r: SyncResponse): View {
  * this session's (the trust rule turns on it) and its harness, then the body indented two spaces, so no
  * body line can pass for a header or the reply line.
  */
-export function messageText(m: Message, myPerson: string | null): string {
+export function messageText(m: Message, myPerson: string | null, sendTool = 'mcp__roster__send'): string {
   const whose = myPerson === null ? '' : m.from.person === myPerson ? " (your user's own agent)" : " (another person's agent)"
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
     `[hall message from ${m.from.address} · person ${m.from.person}${whose} · ${m.from.harness}${kind} · not typed by your user · body indented]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
-    `[reply: mcp__roster__send to "${m.from.address}", toSession "${m.from.sessionId}", fallThrough true, replyTo "${m.id}"]`,
+    `[reply: ${sendTool} to "${m.from.address}", toSession "${m.from.sessionId}", fallThrough true, replyTo "${m.id}"]`,
   ].join('\n')
 }
 
-export const messagesText = (ms: readonly Message[], myPerson: string | null) => ms.map(m => messageText(m, myPerson)).join('\n\n')
+export const messagesText = (ms: readonly Message[], myPerson: string | null, sendTool?: string) => ms.map(m => messageText(m, myPerson, sendTool)).join('\n\n')
 
 const ago = (iso: string | undefined, now: number) => {
   const s = Math.max(0, Math.round((now - (Date.parse(iso ?? '') || now)) / 1000))
@@ -128,7 +128,7 @@ export function sendInput(input: Record<string, unknown>): { to: string; body: s
   const str = (k: string) => (typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined)
   const to = str('to')
   const body = typeof input.body === 'string' ? input.body : ''
-  if (!to || to.split('/').length !== 4) return 'hall: give to as a full address, person/device/project/name (mcp__roster__list shows them).'
+  if (!to || to.split('/').length !== 4) return 'hall: give to as a full address, person/device/project/name (the list tool shows them).'
   if (!body.trim()) return 'hall: give a body.'
   if (new TextEncoder().encode(body).length > MAX_BODY) return `hall: the body is over ${MAX_BODY / 1024} KiB.`
   return {
