@@ -13,6 +13,6 @@ Facts about Claude Code and its mod API that the code depends on. Read before yo
 | A hot reload runs `register` and `session.start` again in the same process, while the old module's running hooks finish. A resumed session is a new process (`CLAUDE_PID` from `$.process.hookEnv()`). | Holds carry over a reload only while their claim stands, and never into a new process. |
 | `~/.claude/sessions/*.json` is Claude Code's session list, in its own format. | Trust it only when it lists this session; otherwise go by card heartbeats. |
 | Edit, Write and NotebookEdit hooks don't see files changed by shell commands. | Changed-file lists miss shell edits. |
-| `$.session.send` to an idle session wakes it. It is missing on older engines. | Wakes go through `send()`, which never throws. |
+| `$.session.send` to another idle session wakes it; to the sender's own session it is refused ("no live session on this machine has id"). `$.prompt.submit` starts a turn once the session is idle. Checked interactively on 2.1.352. | Wakes of other sessions go through `send()`, which never throws; a session wakes itself through `wakeSelf()`. |
 | The `claude-code` module's types exist only once the engine loads the mod; the repo has no tsconfig. | typescript-lsp flags the `claude-code` import. `claude plugin validate .` is the type check. |
 | `claude plugin test` fakes only the host's OS. | Windows behaviour is checked only by running the suite on the PC. |

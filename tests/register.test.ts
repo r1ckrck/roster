@@ -98,7 +98,8 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('prompt.context', ($, e) => ({ blocks: e.blocks }))
-  on('prompt.submit', ($, e) => ({ text: e.text }))
+  selfSent = null
+  on('prompt.submit', ($, e) => { selfSent?.push({ to: 'self me-1', text: e.text }); return { text: e.text } })
   return w
 }
 
@@ -317,9 +318,17 @@ const machineFiles = (extra: Record<string, string> = {}) => baseFiles({
 
 const ownMachine = (w: World) => JSON.parse(w.files.get(`${MACHINE}/me-1.json`) ?? 'null')
 
+/** Where the world records the prompts a session submits to wake itself, as messages to itself. */
+let selfSent: { to: string; text: string }[] | null = null
+
 function captureSends(on: On): { to: string; text: string }[] {
   const sent: { to: string; text: string }[] = []
-  on('session.send', ($, e) => { sent.push({ to: e.to, text: e.text }); return { isDelivered: true } })
+  on('session.send', ($, e) => {
+    if (JSON.stringify(e.to).includes('me-1')) return { isDelivered: false, reason: 'no live session on this machine has id me-1' }
+    sent.push({ to: e.to, text: e.text })
+    return { isDelivered: true }
+  })
+  selfSent = sent
   return sent
 }
 
@@ -526,6 +535,7 @@ test('a gpu holder past its estimate is told once, through a look at the board; 
   await $.tool.call({ tool: 'mcp__roster__hold', resource: 'ram' })
   await clock.advance(70 * 60_000)
   await $.tool.call({ tool: 'mcp__roster__board' })
+  // Busy, it is told at its next tool call, once.
   const r = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
   const text = (r.context ?? []).join('\n')
   expect(text).toContain('past your ~10m estimate')
@@ -566,11 +576,12 @@ test('a first in line that lets its turn pass leaves the line, and the next is t
   const behind = (at: number) => machineCard({ updatedAt: new Date(at).toISOString(), waiting: [{ resource: 'gpu', since: new Date(T0 - 60_000).toISOString() }] })
   // This session is first in line for a free gpu; comfy-pc is behind it.
   const w = world(on, machineFiles({
+    [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle'),
     [`${MACHINE}/me-1.json`]: machineCard({ sessionId: 'me-1', name: 'agent-me', root: ROOT, waiting: [{ resource: 'gpu', since: new Date(T0 - 120_000).toISOString() }] }),
     [`${MACHINE}/comfy-1.json`]: behind(T0),
   }))
   const sent = captureSends(on)
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
   for (let i = 1; i <= 8; i++) {
     w.files.set(`${MACHINE}/comfy-1.json`, behind(T0 + i * 30_000))
     await clock.advance(30_000)
@@ -698,13 +709,14 @@ test('with gpu patterns set but nothing held, the start note adds nothing', asyn
 })
 
 
-test('a waiter that finds itself first with the gpu free tells itself once', async ($, on) => {
+test('an idle waiter that finds itself first with the gpu free wakes itself once', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   world(on, machineFiles({
+    [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle'),
     [`${MACHINE}/me-1.json`]: machineCard({ sessionId: 'me-1', name: 'agent-me', root: ROOT, pid: '4242', waiting: [{ resource: 'gpu', since: new Date(T0 - 60_000).toISOString() }] }),
   }))
   const sent = captureSends(on)
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
   await clock.advance(30_000)
   await clock.advance(30_000)
   expect(sent.length).toBe(1)

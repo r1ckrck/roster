@@ -30,6 +30,7 @@ type State = {
   sessionId: string
   name: string
   status: string
+  isInteractive: boolean
   startedAt: number
   humanAt: number | null
   ready: Ready | null
@@ -105,6 +106,20 @@ async function deleteFile($: $, s: State, path: string): Promise<void> {
 async function send($: $, sessionId: string, text: string): Promise<boolean> {
   try {
     return (await $.session.send({ to: { sessionId }, text })).isDelivered
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Wakes this session when it is idle and interactive: a message to itself is refused, and a submitted
+ * prompt starts a turn. Busy or headless, false: the caller tells it at its next tool call instead.
+ */
+async function wakeSelf($: $, s: State, text: string): Promise<boolean> {
+  if (!s.isInteractive || s.status !== 'idle') return false
+  try {
+    const r = await $.prompt.submit({ text })
+    return !(r && typeof r === 'object' && 'drop' in r && r.drop)
   } catch {
     return false
   }
@@ -427,8 +442,7 @@ async function refreshMachine(
     if (!isFirst) { delete w.freeSeenAt; delete w.wokenAt; continue }
     // Only the timer: a refresh inside a tool call means the agent is active and is told there.
     if (!w.wokenAt && fromTick) {
-      w.wokenAt = iso(now)
-      await send($, s.sessionId, wakeText(w.resource, 'its holder', 'released'))
+      if (await wakeSelf($, s, wakeText(w.resource, 'its holder', 'released'))) w.wokenAt = iso(now)
     }
     if (w.freeSeenAt === undefined) w.freeSeenAt = iso(now)
     else if (now - (Date.parse(w.freeSeenAt) || 0) >= FIRST_CLAIM_MS) lapsed.push(w.resource)
@@ -856,7 +870,7 @@ const TOOLS = [
   },
 ]
 
-async function start($: $, cwd: string): Promise<State> {
+async function start($: $, cwd: string, isInteractive: boolean): Promise<State> {
   const isWin = (await $.env.get('OS')) === 'Windows_NT'
   const home = normPath((isWin ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '')
   const configDir = normPath((await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`)
@@ -874,7 +888,7 @@ async function start($: $, cwd: string): Promise<State> {
   const sessionId = await $.session.id()
   const s: State = {
     isWin, configDir, cwd: normPath(cwd), root, gitTop, isGit, liveDir, runsDir: `${liveDir}/runs`,
-    sessionId, name: sessionId.slice(0, 8), status: 'unknown', startedAt: await $.clock.now(),
+    sessionId, name: sessionId.slice(0, 8), status: 'unknown', isInteractive, startedAt: await $.clock.now(),
     humanAt: null, ready: null, notes: [], edited: [], changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
     warnedShared: new Set(), paused: new Map(), tick: null,
@@ -943,13 +957,13 @@ async function tick($: $, s: State): Promise<void> {
     s.config = await readConfig($, s)
     await refresh($, s, true, true)
     await refreshChanged($, s)
-    // A one-at-a-time hold well past its estimate: its holder is told once, as a message, since it is likely idle.
+    // A one-at-a-time hold well past its estimate: its holder is told once, woken if idle, else at its next tool call.
     const now = await $.clock.now()
     for (const h of s.mholds) {
       const key = `${h.resource}@${h.since}`
       if (isShared(s.config, h.resource) || s.nudged.has(key) || !isPossiblyStale(h, now)) continue
       s.nudged.add(key)
-      if (!(await send($, s.sessionId, overdueNudge(h, now)))) s.personal.push(overdueNudge(h, now))
+      if (!(await wakeSelf($, s, overdueNudge(h, now)))) s.personal.push(overdueNudge(h, now))
     }
     await persist($, s)
   } finally {
@@ -977,7 +991,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       S?.tick?.cancel()
-      const s = await start($, e.cwd)
+      const s = await start($, e.cwd, e.isInteractive !== false)
       S = s
       for (const t of TOOLS) await $.tool.register(t)
       await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free gpu" frees a machine resource.' })
