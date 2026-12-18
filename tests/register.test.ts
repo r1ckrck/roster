@@ -924,9 +924,10 @@ test('a hall message reaches a busy agent at its next tool call, labelled, once,
   expect((again.context ?? []).join('\n').includes('Draft is ready')).toBe(false)
 })
 
-test('a hall message wakes an idle agent with a submitted prompt', async ($, on) => {
+test('a hall message wakes an idle agent with a submitted prompt, a background command running too', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
-  world(on, machineFiles({ [HALL_CLIENT]: hallClient, [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle') }))
+  // "shell": its turn is over, with a background command still running.
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient, [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'shell') }))
   const sent = captureSends(on)
   const h = fakeHall(on)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })

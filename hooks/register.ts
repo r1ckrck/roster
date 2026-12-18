@@ -122,12 +122,15 @@ async function send($: $, sessionId: string, text: string): Promise<boolean> {
   }
 }
 
+/** The session list's status for a session whose turn is over: `shell` is idle with a background command running. */
+const isAtRest = (status: string) => status === 'idle' || status === 'shell'
+
 /**
  * Wakes this session when it is idle and interactive: a message to itself is refused, and a submitted
  * prompt starts a turn. Busy or headless, false: the caller tells it at its next tool call instead.
  */
 async function wakeSelf($: $, s: State, text: string): Promise<boolean> {
-  if (!s.isInteractive || s.status !== 'idle') return false
+  if (!s.isInteractive || !isAtRest(s.status)) return false
   // The tick must keep its heartbeat: a submit still pending after a moment has been taken.
   const submitted = $.prompt.submit({ text }).then(r => !(r && typeof r === 'object' && 'drop' in r && r.drop), () => false)
   return Promise.race([submitted, $.clock.sleep(2_000).then(() => true, () => true)])
@@ -1102,7 +1105,7 @@ async function hallTick($: $, s: State): Promise<void> {
   const h = s.hall
   if (!h || !(await hallSync($, h, hallCardOf(s, await $.clock.now())))) return
   for (const id of s.priorIds) await endSession($, h, id, 5_000)
-  if (!h.inbox.length || !s.isInteractive || s.status !== 'idle') return
+  if (!h.inbox.length || !s.isInteractive || !isAtRest(s.status)) return
   // Taken out so nothing else shows them, but acked only once the prompt carrying them is in: the tick does not wait.
   const ms = h.inbox.splice(0)
   for (const m of ms) h.shown.add(m.id)
