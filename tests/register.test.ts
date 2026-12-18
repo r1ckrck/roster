@@ -11,14 +11,14 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; mtimes: Map<string, number>; writes: string[] }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
 function world(on: On, files: Record<string, string>, dirty = ''): World {
-  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [] }
+  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], alive: new Set([4242]) }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
   let seq = 1
@@ -90,6 +90,8 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
     if (cmd === 'git' && sub === 'check-ignore') return done(0)
     if (cmd === 'powershell') { w.files.delete(norm(e.init?.env?.ROSTER_PATH ?? '')); return done(0) }
     if (cmd === 'rm') { w.files.delete(norm(e.argv[2] ?? '')); return done(0) }
+    if (cmd === 'hostname') return done(0, 'testhost.local\n')
+    if (cmd === 'ps') return done(w.alive.has(Number(e.argv[2])) ? 0 : 1)
     return done(1)
   })
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
@@ -422,13 +424,14 @@ test('closing the session frees its machine holds and tells whoever is in line',
 })
 
 test("a crashed holder's card is removed and whoever is in line is told", async ($, on) => {
-  mock.clock(on, { now: T0 })
+  const clock = mock.clock(on, { now: T0 })
   const crashed = machineCard({ sessionId: 'dead-1', name: 'old-render', holds: [gpuHold()], updatedAt: new Date(T0 - 5 * 60_000).toISOString() })
   const w = world(on, machineFiles({
     [`${MACHINE}/dead-1.json`]: crashed,
     [`${MACHINE}/comfy-1.json`]: machineCard({ waiting: [{ resource: 'gpu', since: new Date(T0 - 60_000).toISOString() }] }),
-    [`${HOME}/.claude/roster/locks/gpu.json`]: JSON.stringify({ sessionId: 'dead-1', name: 'old-render', since: new Date(T0 - 40 * 60_000).toISOString() }),
-    // A claim whose session crashed before its card showed it.
+    // Its process on this host has ended: the claim goes at once.
+    [`${HOME}/.claude/roster/locks/gpu.json`]: JSON.stringify({ sessionId: 'dead-1', name: 'old-render', since: new Date(T0 - 40 * 60_000).toISOString(), pid: 9001, host: 'testhost' }),
+    // An older claim with no process named, from a session that crashed before its card showed it.
     [`${HOME}/.claude/roster/locks/vram.json`]: JSON.stringify({ sessionId: 'ghost-9', name: 'ghost', since: new Date(T0 - 40 * 60_000).toISOString() }),
   }))
   const sent = captureSends(on)
@@ -436,6 +439,9 @@ test("a crashed holder's card is removed and whoever is in line is told", async 
   expect(w.files.has(`${MACHINE}/dead-1.json`)).toBe(false)
   // Claims whose owners are gone go too, card or not, so background waits watching them end.
   expect(w.files.has(`${HOME}/.claude/roster/locks/gpu.json`)).toBe(false)
+  // With no process to check, it goes only once this session has seen it unrefreshed for 45 s.
+  expect(w.files.has(`${HOME}/.claude/roster/locks/vram.json`)).toBe(true)
+  await clock.advance(60_000)
   expect(w.files.has(`${HOME}/.claude/roster/locks/vram.json`)).toBe(false)
   expect(sent.length).toBe(1)
   expect(sent[0]?.text).toContain("gpu is free now (old-render's session ended)")
@@ -548,7 +554,7 @@ test('a gpu holder past its estimate is told once, through a look at the board; 
 
 
 const LOCKS = `${HOME}/.claude/roster/locks`
-const lockFor = (sessionId: string, name: string, sinceMs: number) => JSON.stringify({ sessionId, name, since: new Date(sinceMs).toISOString() })
+const lockFor = (sessionId: string, name: string, sinceMs: number, pid?: number) => JSON.stringify({ sessionId, name, since: new Date(sinceMs).toISOString(), ...(pid ? { pid, host: 'testhost' } : {}) })
 
 test('a fresh claim by another session blocks the gpu before its card shows it', async ($, on) => {
   mock.clock(on, { now: T0 })
@@ -563,7 +569,7 @@ test('a fresh claim by another session blocks the gpu before its card shows it',
 
 test('a claim left by a session that is gone is taken over, and only one claim exists', async ($, on) => {
   mock.clock(on, { now: T0 })
-  const w = world(on, machineFiles({ [`${LOCKS}/gpu.json`]: lockFor('dead-1', 'old', T0 - 10 * 60_000) }))
+  const w = world(on, machineFiles({ [`${LOCKS}/gpu.json`]: lockFor('dead-1', 'old', T0 - 10 * 60_000, 9001) }))
   let claim: unknown = null
   on('tool.call', () => { claim = JSON.parse(w.files.get(`${LOCKS}/gpu.json`) ?? 'null'); return { result: { stdout: '', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
@@ -1022,7 +1028,7 @@ test('a claim from another user or a roster-hold process stands while its file i
 test('a takeover in progress elsewhere keeps others off the stale claim; a guard left by a crashed taker is cleared', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const claim = `${SHARED_LOCKS}/gpu.json`
-  const stale = JSON.stringify({ sessionId: 'gone-1', name: 'crashed', since: new Date(T0 - 40 * 60_000).toISOString() })
+  const stale = JSON.stringify({ sessionId: 'gone-1', name: 'crashed', since: new Date(T0 - 40 * 60_000).toISOString(), pid: 9002, host: 'testhost' })
   const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }), [claim]: stale, [`${claim}.taking`]: 'other-taker' }))
   w.mtimes.set(`${claim}.taking`, T0 - 5_000)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
@@ -1037,4 +1043,22 @@ test('a takeover in progress elsewhere keeps others off the stale claim; a guard
   expect(String(again.result)).toContain('hold gpu')
   expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('me-1')
   expect(w.files.has(`${claim}.taking`)).toBe(false)
+})
+
+test('a claim whose process still runs on this host stands however old its file: the machine slept', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const claim = `${SHARED_LOCKS}/gpu.json`
+  const rendering = JSON.stringify({ sessionId: 'process:testhost:777', name: 'roster-hold render', since: new Date(T0 - 60 * 60_000).toISOString(), pid: 777, host: 'testhost' })
+  const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }), [claim]: rendering }))
+  w.alive.add(777)
+  w.mtimes.set(claim, T0 - 50 * 60_000)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(5 * 60_000)
+  const held = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(held.result)).toContain('was just taken by roster-hold render')
+  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('process:testhost:777')
+  // Its process ends: the claim goes on the next look.
+  w.alive.delete(777)
+  const after = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  expect(String(after.result)).toContain('hold gpu')
 })

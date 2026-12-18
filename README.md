@@ -87,9 +87,9 @@ These three exist with no setup. Patterns say which commands take them, in `mach
 **When the GPU is taken:**
 
 - **Estimate.** Each hold carries how long it should take: the longest of the last five runs of the same pattern (erring long, since one pattern may cover quick and long jobs), or what the agent gave (`mcp__roster__hold` with `expect`, e.g. `"3h"`). Others see "gpu held by comfy-pc in comfy-studio for 40m, expects ~3h".
-- **One at a time, for sure.** Taking `gpu` claims `<claim folder>/gpu.json`, which only one holder can create. Its holder rewrites it every 30 s; a claim whose session is gone and whose file has gone three minutes without a rewrite is taken over.
+- **One at a time, for sure.** Taking `gpu` claims `<claim folder>/gpu.json`, which only one holder can create. The claim names its process, host and user: on that host, a claim stands while its process runs, however old its file (a machine that slept), and goes once the process has ended. Where the process can't be checked (Windows, another host, an older claim), it is taken over once its session is gone and a taker has seen it go unrefreshed for 45 s; holders rewrite it every 30 s.
 - **Every user and harness on the machine.** The claim folder is `~/.claude/roster/locks` unless `lockDir` in `~/.claude/roster.json` (or `ROSTER_LOCK_DIR`) names one, an absolute path such as `/data/appdata/roster/locks`. Set the same folder for every OS user and agent harness on a shared machine, so their sessions, Pi agents and scripts exclude each other too. Make it setgid and group-writable for a group they all share (`chmod 2775`, no sticky bit), and give those users `umask 002`. Every user's roster must be 0.4.1 or later before the folder is shared or `roster-hold` is used: older versions don't read `lockDir`, and clear claims that `roster-hold` keeps fresh. A stale claim is taken over by one taker at a time, through a `<claim>.taking` guard file.
-- **Scripts.** `bin/roster-hold` takes a resource from a script through the same claim: `roster-hold gpu -- <command>` holds it while the command runs; `roster-hold take gpu --pid <pid>` holds it while that process runs, until `roster-hold release gpu`. `--wait <seconds>` waits for it; held by someone else, it exits 3 and names the holder.
+- **Scripts.** `bin/roster-hold` takes a resource from a script through the same claim: `roster-hold gpu -- <command>` becomes the command and holds the resource exactly as long as it runs; `roster-hold take gpu --pid <pid>` holds it while that process runs, or until `roster-hold release gpu` by the same user. `--wait <seconds>` waits for it; held by someone else, it exits 3 and names the holder.
 - **In line.** A refused agent is put in line. When the holder releases, its session ends, or a crashed holder is cleaned up, roster messages the first in line, which wakes a session waiting idle; a waiter that finds itself first with nobody having told it, idle, is woken with a new prompt. It has three minutes to take it; if it doesn't, it leaves the line and the next is messaged. `mcp__roster__release` on a resource you only wait for takes you out of the line, and tells the next.
 - **Waiting in place.** `mcp__roster__wait` waits for the resource inside one tool call (15 minutes by default, 60 at most), then returns so the agent runs its command.
 - **Possibly stale.** A hold a quarter past its estimate (five minutes at least), or an hour old with none, is marked possibly stale. Its holder is told once (as a new prompt if it is idle, else after its next tool call), and agents refused by it are told to ask it whether it still needs the resource. A run freed by the person, cut by a session's end or a failed start is kept out of later estimates.
@@ -164,7 +164,7 @@ Each session syncs every 30 s: it sends its card (the project card with its mach
 
 | Tool (Claude Code) | Arguments | Does |
 |---|---|---|
-| `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `thread`, `kind`, `fallThrough` | Sends a message. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
+| `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `kind` | Sends a message. A reply (`replyTo`) joins the thread of the message it answers. With `toSession` it goes to that session while it is online, then to any session at the address. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
 | `mcp__roster__thread` | `thread` | Every message in a thread, oldest first. |
 
@@ -173,7 +173,7 @@ Each session syncs every 30 s: it sends its card (the project card with its mach
 ```
 [hall message from neha/neha-mac/notes/scribe · person neha (another person's agent) · pi · not typed by your user · body indented]
   Draft is ready.
-[reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", fallThrough true, replyTo "m-1"]
+[reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", replyTo "m-1"]
 ```
 
 A busy agent gets it after its next tool call; an idle one is woken with it as a new prompt. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.

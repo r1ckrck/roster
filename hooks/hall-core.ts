@@ -72,7 +72,7 @@ export function messageText(m: Message, myPerson: string | null, sendTool = 'mcp
   return [
     `[hall message from ${m.from.address} · person ${m.from.person}${whose} · ${m.from.harness}${kind} · not typed by your user · body indented]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
-    `[reply: ${sendTool} to "${m.from.address}", toSession "${m.from.sessionId}", fallThrough true, replyTo "${m.id}"]`,
+    `[reply: ${sendTool} to "${m.from.address}", toSession "${m.from.sessionId}", replyTo "${m.id}"]`,
   ].join('\n')
 }
 
@@ -123,20 +123,25 @@ export function errorText(status: number, body: { error?: string; message?: stri
   return `hall: refused (${status}${body?.error ? ` ${body.error}` : ''})${body?.message ? `: ${body.message}` : ''}.`
 }
 
-/** A send's input, checked: the body and address the agent gave, within hall's limits. */
-export function sendInput(input: Record<string, unknown>): { to: string; body: string; toSession?: string; replyTo?: string; thread?: string; kind?: string; fallThrough?: boolean } | string {
+/**
+ * A send's input, checked: the address and body within hall's limits. A reply joins the thread of the
+ * message it answers (`threadOf`, from the messages this session was shown); naming a session means
+ * that session while it is online, then any session at the address (fallThrough).
+ */
+export function sendInput(input: Record<string, unknown>, threadOf: (id: string) => string | undefined = () => undefined): { to: string; body: string; toSession?: string; replyTo?: string; thread?: string; kind?: string; fallThrough?: boolean } | string {
   const str = (k: string) => (typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined)
   const to = str('to')
   const body = typeof input.body === 'string' ? input.body : ''
   if (!to || to.split('/').length !== 4) return 'hall: give to as a full address, person/device/project/name (the list tool shows them).'
   if (!body.trim()) return 'hall: give a body.'
   if (new TextEncoder().encode(body).length > MAX_BODY) return `hall: the body is over ${MAX_BODY / 1024} KiB.`
+  const replyTo = str('replyTo')
+  const thread = replyTo ? threadOf(replyTo) : undefined
   return {
     to, body,
-    ...(str('toSession') ? { toSession: str('toSession') } : {}),
-    ...(str('replyTo') ? { replyTo: str('replyTo') } : {}),
-    ...(str('thread') ? { thread: str('thread') } : {}),
+    ...(str('toSession') ? { toSession: str('toSession'), fallThrough: true } : {}),
+    ...(replyTo ? { replyTo } : {}),
+    ...(thread ? { thread } : {}),
     ...(str('kind') ? { kind: str('kind') } : {}),
-    ...(input.fallThrough === true ? { fallThrough: true } : {}),
   }
 }

@@ -45,7 +45,7 @@ describe('hall', () => {
     const [first, body, reply] = messageText(message({ kind: 'handoff' }), 'r1ckrck').split('\n')
     expect(first).toBe("[hall message from neha/neha-mac/notes/scribe · person neha (another person's agent) · pi · handoff · not typed by your user · body indented]")
     expect(body).toBe('  Draft is ready.')
-    expect(reply).toBe('[reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", fallThrough true, replyTo "m-1"]')
+    expect(reply).toBe('[reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", replyTo "m-1"]')
     expect(messageText(message(), 'neha').split('\n')[0]).toContain("person neha (your user's own agent)")
   })
 
@@ -68,6 +68,8 @@ describe('hall', () => {
   test('a send needs a full address and a body', () => {
     expect(sendInput({ to: 'art', body: 'hi' })).toContain('full address')
     expect(sendInput({ to: 'a/b/c/d', body: ' ' })).toContain('give a body')
-    expect(sendInput({ to: 'a/b/c/d', body: 'hi', toSession: 's', fallThrough: true })).toEqual({ to: 'a/b/c/d', body: 'hi', toSession: 's', fallThrough: true })
+    // A reply names a session and joins the thread of what it answers; the session may go, the reply still lands.
+    expect(sendInput({ to: 'a/b/c/d', body: 'hi', toSession: 's', replyTo: 'm-1' }, id => (id === 'm-1' ? 't-1' : undefined)))
+      .toEqual({ to: 'a/b/c/d', body: 'hi', toSession: 's', fallThrough: true, replyTo: 'm-1', thread: 't-1' })
   })
 })

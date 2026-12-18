@@ -750,37 +750,59 @@ export function lockBlock(resource: string, name: string): string {
  * The claim on a one-at-a-time resource, in `roster/locks/<resource>.json`:
  * created only where absent, so two sessions never both hold it.
  */
-export type Lock = { sessionId: string; name: string; since: string }
+/** A claim. `pid`, `host` and `user` name the holding process, so a taker on the same host can see it run. */
+export type Lock = { sessionId: string; name: string; since: string; pid?: number; host?: string; user?: string }
+
+/** A host name as every holder writes it: lower case, before the first dot (`r1ckrck-MBP.local` → `r1ckrck-mbp`). */
+export const shortHost = (h: string) => h.trim().toLowerCase().split('.')[0] ?? ''
 
 export function parseLock(text: string | undefined): Lock | null {
   try {
     const l = JSON.parse(text ?? '') as Partial<Lock>
-    return typeof l?.sessionId === 'string' && typeof l.since === 'string'
-      ? { sessionId: l.sessionId, name: typeof l.name === 'string' ? l.name : l.sessionId.slice(0, 8), since: l.since }
-      : null
+    if (typeof l?.sessionId !== 'string' || typeof l.since !== 'string') return null
+    return {
+      sessionId: l.sessionId, name: typeof l.name === 'string' ? l.name : l.sessionId.slice(0, 8), since: l.since,
+      ...(typeof l.pid === 'number' && l.pid > 0 ? { pid: l.pid } : {}),
+      ...(typeof l.host === 'string' ? { host: shortHost(l.host) } : {}),
+      ...(typeof l.user === 'string' ? { user: l.user } : {}),
+    }
   } catch {
     return null
   }
 }
 
+/** How long a taker watches a claim file stay unrefreshed, on its own clock, before it counts as stale. */
+export const TWO_LOOK_MS = 45_000
+
+/** What a taker knows about a claim's holder besides the claim itself. */
+export type ClaimSigns = {
+  liveIds: ReadonlySet<string> | null
+  freshCards: ReadonlySet<string>
+  freedAt: string | undefined
+  now: number
+  /** Whether the claim's process runs, when it is on this host and can be checked; null when it cannot. */
+  pidAlive: boolean | null
+  /** This taker's earlier look at the claim file's time, if it has one. */
+  earlierLook: { mtimeMs: number; at: number } | null
+}
+
 /**
- * Whether a claim can be taken over: the person freed the resource after it
- * was made, or its owner is gone by three signs: missing from the session list
- * (when it can be read), no machine card written in the last few minutes, and
- * the claim file itself not refreshed in as long (its owner rewrites it every
- * tick; another OS user's session, or a roster-hold process, shows only that);
- * never within the grace a new claim gets before its card is written.
+ * Whether a claim can be taken over: the person freed the resource after it was made; or its process,
+ * on this host, has ended. A process that still runs keeps it, however old the file (a machine that slept).
+ * Otherwise, past the grace a new claim gets, its owner is gone when it is missing from the session list
+ * (when that can be read), has no machine card written in the last few minutes, and this taker has seen the
+ * claim file go unrefreshed for TWO_LOOK_MS on its own clock (holders rewrite it every 30 s).
  * An unreadable claim past the grace is stale too.
  */
-export function isLockStale(
-  lock: Lock | null, mtimeMs: number, liveIds: ReadonlySet<string> | null, freshCards: ReadonlySet<string>,
-  freedAt: string | undefined, now: number,
-): boolean {
-  if (!lock) return now - mtimeMs > LIVE_GRACE_MS
+export function isLockStale(lock: Lock | null, mtimeMs: number, sign: ClaimSigns): boolean {
+  if (!lock) return sign.now - mtimeMs > LIVE_GRACE_MS
   const at = Date.parse(lock.since) || 0
-  if (freedAt !== undefined && at <= (Date.parse(freedAt) || 0)) return true
-  if (now - at < LIVE_GRACE_MS) return false
-  return !liveIds?.has(lock.sessionId) && !freshCards.has(lock.sessionId) && now - mtimeMs >= HEARTBEAT_STALE_MS
+  if (sign.freedAt !== undefined && at <= (Date.parse(sign.freedAt) || 0)) return true
+  if (sign.now - at < LIVE_GRACE_MS) return false
+  if (sign.pidAlive !== null) return !sign.pidAlive
+  if (sign.liveIds?.has(lock.sessionId) || sign.freshCards.has(lock.sessionId)) return false
+  const look = sign.earlierLook
+  return look !== null && look.mtimeMs === mtimeMs && sign.now - look.at >= TWO_LOOK_MS
 }
 
 export function sharedNote(holders: readonly MachineHolder[], now: number): string {

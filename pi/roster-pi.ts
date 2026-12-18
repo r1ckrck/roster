@@ -1,18 +1,16 @@
 // roster-pi: roster for Pi agents. hall (directory and messages) and one-at-a-time machine claims (gpu),
 // sharing roster's logic through the copies in lib/, which a test keeps identical to roster's hooks/.
 // Plain Node: no Pi import at run time, so the tests run outside Pi; index.ts hands in what Pi provides.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock } from "./lib/core.ts";
+import { TWO_LOOK_MS, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
 import { END_TIMEOUT_MS, SYNC_TIMEOUT_MS, applySync, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, sendInput, sendText } from "./lib/hall-core.ts";
 import type { HallClient, View } from "./lib/hall-core.ts";
 import type { Card, Message, SendResponse, SyncResponse } from "./lib/hall-types.ts";
 
 export const TICK_MS = 30_000;
-/** A claim not refreshed for this long, by its owner's tick, is stale: the same rule roster's sessions use. */
-export const CLAIM_STALE_MS = 3 * 60_000;
 const GUARD_STALE_MS = 30_000;
 /** A body longer than this (about 2K tokens) goes to the spill folder, with its first lines and a pointer. */
 export const SPILL_CHARS = 8_000;
@@ -31,6 +29,8 @@ export type Pi = {
 	registerTool(tool: { name: string; label: string; description: string; parameters: unknown; execute: (id: string, params: any, signal?: AbortSignal) => Promise<{ content: { type: "text"; text: string }[]; details?: unknown; isError?: boolean }> }): void;
 	sendMessage(message: { customType: string; content: string; display: boolean }, options: { deliverAs: "steer" | "followUp" | "nextTurn"; triggerTurn?: boolean }): void;
 	getSessionName?(): string | undefined;
+	getActiveTools?(): string[];
+	setActiveTools?(names: string[]): void;
 };
 /** TypeBox's builder, as much of it as the tool schemas use. */
 export type TypeBuilder = {
@@ -42,9 +42,15 @@ export type TypeBuilder = {
 	Literal(v: string): unknown;
 };
 
-export type Env = { get(name: string): string | undefined; now(): number; fetch: typeof fetch; uuid(): string };
+export type Env = { get(name: string): string | undefined; now(): number; fetch: typeof fetch; uuid(): string; pidAlive(pid: number): boolean | null };
 
-const nodeEnv: Env = { get: n => process.env[n], now: () => Date.now(), fetch: (...a) => fetch(...a), uuid: () => crypto.randomUUID() };
+/** Whether a process runs: signal 0 answers ESRCH when it is gone, EPERM for another user's live one. Not told on Windows. */
+function pidAlive(pid: number): boolean | null {
+	if (process.platform === "win32") return null;
+	try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM" ? true : (err as NodeJS.ErrnoException).code === "ESRCH" ? false : null; }
+}
+
+const nodeEnv: Env = { get: n => process.env[n], now: () => Date.now(), fetch: (...a) => fetch(...a), uuid: () => crypto.randomUUID(), pidAlive };
 
 type State = {
 	ctx: Ctx;
@@ -56,7 +62,9 @@ type State = {
 	lockDir: string;
 	/** Claims this session holds: resource → the tool calls running on it. */
 	claims: Map<string, Set<string>>;
-	hall: { client: HallClient; cursor: string | null; view: View; inbox: Message[]; shown: Set<string>; ack: string[]; person: string | null; synced: boolean; inflight: Promise<boolean> | null } | null;
+	/** Claim file times this session has seen: path → the time, and when it first saw it. */
+	looks: Map<string, { mtimeMs: number; at: number }>;
+	hall: { client: HallClient; cursor: string | null; view: View; threads: Map<string, string>; inbox: Message[]; shown: Set<string>; ack: string[]; person: string | null; synced: boolean; inflight: Promise<boolean> | null } | null;
 	timer: ReturnType<typeof setInterval> | null;
 };
 
@@ -78,6 +86,8 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	const claudeDir = env.get("CLAUDE_CONFIG_DIR") ?? join(home, ".claude");
 	const agentDir = env.get("PI_CODING_AGENT_DIR") ?? join(home, ".pi", "agent");
 	const iso = (ms: number) => new Date(ms).toISOString();
+	const myHost = shortHost(hostname());
+	const myUser = (() => { try { return userInfo().username; } catch { return ""; } })();
 
 	// ---------- claims ----------
 
@@ -91,7 +101,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
 				const fd = openSync(path, "wx");
-				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (pi)`, since: iso(env.now()) }));
+				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (pi)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
 				closeSync(fd);
 				return null;
 			} catch (err) {
@@ -100,17 +110,42 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			const text = readText(path);
 			const owner = parseLock(text);
 			if (owner?.sessionId === ownerId(st)) return null;
-			const isStale = () => { try { return env.now() - statSync(path).mtimeMs >= CLAIM_STALE_MS; } catch { return false; } };
+			const isStale = () => { try { return isClaimStale(st, path, statSync(path).mtimeMs); } catch { return false; } };
 			if (!isStale()) return owner?.name ?? "another session";
 			// Takers take turns through the guard, and remove the claim only if it is still stale under it.
 			const guard = `${path}.taking`;
 			try { writeFileSync(guard, st.sessionId, { flag: "wx" }); } catch {
-				try { if (env.now() - statSync(guard).mtimeMs > GUARD_STALE_MS) unlinkSync(guard); } catch { /* gone */ }
+				clearGuard(st, guard);
 				return owner?.name ?? "another session";
 			}
 			try { if (isStale()) unlinkSync(path); } catch { /* gone */ } finally { try { unlinkSync(guard); } catch { /* gone */ } }
 		}
 		return "another session";
+	}
+
+	/**
+	 * roster's rule: a claim whose process runs on this host stands, however old its file (a machine that
+	 * slept), and one whose process ended is stale; with no process to check, stale once this session has
+	 * seen the file go unrefreshed for TWO_LOOK_MS on its own clock.
+	 */
+	function isClaimStale(st: State, path: string, mtimeMs: number): boolean {
+		const lock = parseLock(readText(path));
+		if (lock?.pid && lock.host === myHost) {
+			const alive = env.pidAlive(lock.pid);
+			if (alive !== null) return !alive;
+		}
+		const seen = st.looks.get(path);
+		if (seen?.mtimeMs !== mtimeMs) { st.looks.set(path, { mtimeMs, at: env.now() }); return false; }
+		return env.now() - seen.at >= TWO_LOOK_MS;
+	}
+
+	/** A crashed taker's guard: moved aside, removed only if still old; a fresh one moved by mistake is put back. */
+	function clearGuard(st: State, guard: string): void {
+		try { if (env.now() - statSync(guard).mtimeMs <= GUARD_STALE_MS) return; } catch { return; }
+		const aside = `${guard}.${st.sessionId}`;
+		try { renameSync(guard, aside); } catch { return; }
+		try { if (env.now() - statSync(aside).mtimeMs <= GUARD_STALE_MS) writeFileSync(guard, readFileSync(aside), { flag: "wx" }); } catch { /* another took it */ }
+		try { unlinkSync(aside); } catch { /* gone */ }
 	}
 
 	function release(st: State, resource: string): void {
@@ -169,6 +204,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 				h.view = applySync(h.view, data);
 				h.person = h.view.get(st.sessionId)?.person ?? h.person;
 				for (const m of data.messages) {
+					h.threads.set(m.id, m.thread);
 					if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id); }
 					else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m);
 				}
@@ -222,17 +258,20 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		if (s?.timer) clearInterval(s.timer);
 		s = null;
 		// Headless runs and subagents exit when their prompt is done: no sync, no holds.
-		if (env.get("PI_SUBAGENT_DEPTH") || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
+		if (env.get("PI_SUBAGENT_DEPTH") || (ctx.mode !== "tui" && ctx.mode !== "rpc")) {
+			pi.setActiveTools?.((pi.getActiveTools?.() ?? []).filter(n => !n.startsWith("hall_")));
+			return;
+		}
 		const root = rootOf(ctx.cwd);
 		const config = mergeConfig(parseConfig(readText(join(claudeDir, "roster.json"))), parseConfig(readText(join(root, ".claude", "roster.json"))));
 		const lockDir = env.get("ROSTER_LOCK_DIR") ?? config.lockDir ?? join(claudeDir, "roster", "locks");
 		const client = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), "pi");
 		const sessionId = ctx.sessionManager.getSessionId();
 		const st: State = {
-			ctx, sessionId, root, config, lockDir, claims: new Map(), timer: null,
+			ctx, sessionId, root, config, lockDir, claims: new Map(), looks: new Map(), timer: null,
 			name: pi.getSessionName?.() ?? ctx.sessionManager.getSessionName?.() ?? `${basename(root)}-${sessionId.slice(0, 4)}`,
 			startedAt: iso(env.now()),
-			hall: client ? { client, cursor: null, view: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null } : null,
+			hall: client ? { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null } : null,
 		};
 		s = st;
 		st.timer = setInterval(() => { void tick(st); }, TICK_MS);
@@ -254,6 +293,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			const holder = claim(st, resource);
 			if (holder) {
 				for (const r of taken) release(st, r);
+				for (const [r, calls] of [...st.claims]) if (calls.delete(event.toolCallId) && !calls.size) release(st, r);
 				return { block: true, reason: `roster: wait: ${resource} is held by ${holder}. It is one at a time, so this command has not run. Do other work, and run it again in a few minutes.` };
 			}
 			st.claims.set(resource, new Set([event.toolCallId]));
@@ -261,7 +301,8 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		}
 	});
 
-	pi.on("tool_result", async event => {
+	// Fires for every call that was finalized, blocked or aborted after tool_call included; tool_result does not.
+	pi.on("tool_execution_end", async event => {
 		const st = s;
 		if (!st) return;
 		for (const [resource, calls] of [...st.claims]) {
@@ -287,15 +328,12 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	pi.registerTool({
 		name: SEND_TOOL,
 		label: "hall send",
-		description: "Message an agent through hall; to is person/device/project/name (hall_list).",
-		parameters: Type.Object({
-			to: Type.String(), body: Type.String(), toSession: opt(Type.String()), replyTo: opt(Type.String()),
-			thread: opt(Type.String()), kind: opt(Type.String()), fallThrough: opt(Type.Boolean()),
-		}),
+		description: "Message an agent via hall. to: person/device/project/name.",
+		parameters: Type.Object({ to: Type.String(), body: Type.String(), toSession: opt(Type.String()), replyTo: opt(Type.String()), kind: opt(Type.String()) }),
 		async execute(_id, params) {
 			const st = s;
 			if (!st?.hall) return off();
-			const req = sendInput(params);
+			const req = sendInput(params, id => st.hall?.threads.get(id));
 			if (typeof req === "string") return text(req);
 			if (!st.hall.synced && !(await sync(st))) return text("hall: not reachable now; nothing was sent.");
 			const id = env.uuid();
@@ -313,7 +351,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	pi.registerTool({
 		name: "hall_list",
 		label: "hall list",
-		description: "List agents in hall: address, harness, status, session.",
+		description: "List agents in hall.",
 		parameters: Type.Object({ scope: opt(Type.Union([Type.Literal("mine"), Type.Literal("all")])), project: opt(Type.String()), device: opt(Type.String()), online: opt(Type.Boolean()) }),
 		async execute(_id, params) {
 			const st = s;
@@ -333,7 +371,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	pi.registerTool({
 		name: "hall_thread",
 		label: "hall thread",
-		description: "Show a hall thread's messages, oldest first.",
+		description: "Show a hall thread.",
 		parameters: Type.Object({ thread: Type.String() }),
 		async execute(_id, params) {
 			const st = s;

@@ -15,4 +15,5 @@ Facts about Claude Code and its mod API that the code depends on. Read before yo
 | Edit, Write and NotebookEdit hooks don't see files changed by shell commands. | Changed-file lists miss shell edits. |
 | `$.session.send` to another idle session wakes it; to the sender's own session it is refused ("no live session on this machine has id"). `$.prompt.submit` starts a turn once the session is idle. Checked interactively on 2.1.352. | Wakes of other sessions go through `send()`, which never throws; a session wakes itself through `wakeSelf()`. |
 | The `claude-code` module's types exist only once the engine loads the mod; the repo has no tsconfig. | typescript-lsp flags the `claude-code` import. `claude plugin validate .` is the type check. |
+| Process ids from Git Bash (`$$`) are MSYS ids, not Windows ids. | Claims are judged by their process only off Windows; on Windows, by session, card and two looks at the file. |
 | `claude plugin test` fakes only the host's OS. | Windows behaviour is checked only by running the suite on the PC. |

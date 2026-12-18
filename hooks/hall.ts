@@ -14,6 +14,8 @@ export type Hall = {
   view: View
   /** Returned by hall and not yet shown to the agent, oldest first. */
   inbox: Message[]
+  /** The thread of each message this session was handed, so a reply joins it. */
+  threads: Map<string, string>
   /** Ids shown to the agent: acked at the next sync, and never shown twice. */
   shown: Set<string>
   ack: string[]
@@ -34,7 +36,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null }
+  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null }
 }
 
 async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
@@ -84,6 +86,7 @@ async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
     h.address = own?.address ?? h.address
     h.person = own?.person ?? h.person
     for (const m of data.messages) {
+      h.threads.set(m.id, m.thread)
       // Shown already, yet back: hall missed the ack (sent under an id before a /clear). Ack it again.
       if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id) }
       else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m)
@@ -120,7 +123,7 @@ export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = E
 }
 
 export async function send($: $, h: Hall, from: string, input: Record<string, unknown>, newId: string, card: Card): Promise<string> {
-  const req = sendInput(input)
+  const req = sendInput(input, id => h.threads.get(id))
   if (typeof req === 'string') return req
   if (!h.synced.has(from) && !(await sync($, h, card))) return `hall: nothing was sent: ${h.lastError ?? 'hall did not answer'}.`
   // The same id twice: a send that timed out after hall stored it is not sent again.

@@ -37,16 +37,21 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object } = 
 
 	const handlers = new Map<string, (e: any, ctx: Ctx) => unknown>();
 	const tools = new Map<string, any>();
+	let active: string[] = [];
 	const sent: Sent[] = [];
 	const pi: Pi = {
 		on: (event, h) => { handlers.set(event, h); },
-		registerTool: t => { tools.set(t.name, t); },
+		registerTool: t => { tools.set(t.name, t); active.push(t.name); },
+		getActiveTools: () => active,
+		setActiveTools: names => { active = names; },
 		sendMessage: (m, o) => { sent.push({ content: m.content, deliverAs: o.deliverAs, triggerTurn: o.triggerTurn }); },
 		getSessionName: () => "drafter",
 	};
 	const hall = { calls: [] as { path: string; body: any }[], inbox: [] as any[], acked: [] as string[] };
 	let now = Date.parse("2026-12-18T12:00:00.000Z");
+	const alive = new Set<number>([process.pid]);
 	const env: Env = {
+		pidAlive: pid => alive.has(pid),
 		get: n => ({ HOME: home } as Record<string, string>)[n],
 		now: () => now,
 		uuid: () => "u-1",
@@ -76,7 +81,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object } = 
 	createRosterPi(pi, fakeType, env);
 	const fire = async (event: string, e: unknown = {}) => handlers.get(event)?.(e, ctx);
 	const settle = () => new Promise(r => setTimeout(r, 20));
-	return { home, proj, tools, sent, hall, ctx, fire, settle, setIdle: (v: boolean) => { idle = v; }, advance: (ms: number) => { now += ms; }, sessionFile };
+	return { home, proj, tools, sent, hall, ctx, fire, settle, alive, active: () => active, setIdle: (v: boolean) => { idle = v; }, advance: (ms: number) => { now += ms; }, sessionFile };
 }
 
 const message = (id: string, body: string) => ({
@@ -91,12 +96,13 @@ test("the copies in lib/ match roster's hooks/", () => {
 	}
 });
 
-test("headless, or without a client file, roster-pi makes no call", async () => {
+test("headless, or without a client file, roster-pi makes no call; headless, its tools are off", async () => {
 	for (const o of [{ mode: "print" }, { hall: false }]) {
 		const t = setup(o);
 		await t.fire("session_start");
 		await t.settle();
 		assert.deepEqual(t.hall.calls, []);
+		if (o.mode === "print") assert.deepEqual(t.active().filter(n => n.startsWith("hall_")), []);
 		await t.fire("session_shutdown");
 	}
 });
@@ -135,29 +141,43 @@ test("a busy session gets its messages when its run settles, and a long body goe
 	await t.fire("session_shutdown");
 });
 
-test("a gpu command takes the shared claim and frees it when it ends; a fresh claim of another stops it", async () => {
+test("a gpu command takes the shared claim, with its process, and frees it when the call ends", async () => {
 	const t = setup();
 	await t.fire("session_start");
 	const claim = join(t.home, "locks", "gpu.json");
 	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "a", input: { command: "comfy-run job.json" } }), undefined);
-	assert.equal(JSON.parse(readFileSync(claim, "utf8")).sessionId, "pi:p-1");
-	await t.fire("tool_result", { toolCallId: "a" });
+	const c = JSON.parse(readFileSync(claim, "utf8"));
+	assert.equal(c.sessionId, "pi:p-1");
+	assert.equal(c.pid, process.pid);
+	// tool_execution_end fires for a call blocked or aborted after tool_call too; tool_result does not.
+	await t.fire("tool_execution_end", { toolCallId: "a" });
 	assert.equal(existsSync(claim), false);
+	await t.fire("tool_call", { toolName: "bash", toolCallId: "b", input: { command: "ls" } });
+	assert.equal(existsSync(claim), false);
+	await t.fire("session_shutdown");
+});
 
-	writeFileSync(claim, JSON.stringify({ sessionId: "c-9", name: "comfy-pc", since: "2026-12-18T11:00:00.000Z" }));
-	const blocked = await t.fire("tool_call", { toolName: "bash", toolCallId: "b", input: { command: "comfy-run job.json" } }) as { block: boolean; reason: string };
-	assert.equal(blocked.block, true);
-	assert.match(blocked.reason, /gpu is held by comfy-pc/);
-	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "c", input: { command: "ls" } }), undefined);
-
-	// Unrefreshed for four minutes, it is stale: taken over under the guard.
-	const old = new Date(Date.parse("2026-12-18T12:00:00.000Z") - 4 * 60_000);
+test("a claim whose process runs stands however old its file; one with no process goes after two looks 45 s apart", async () => {
+	const t = setup();
+	await t.fire("session_start");
+	const claim = join(t.home, "locks", "gpu.json");
+	const host = (await import("node:os")).hostname().toLowerCase().split(".")[0];
+	t.alive.add(777);
+	mkdirSync(join(t.home, "locks"), { recursive: true });
+	writeFileSync(claim, JSON.stringify({ sessionId: "process:x:777", name: "roster-hold render", since: "2026-12-18T11:00:00.000Z", pid: 777, host }));
+	const old = new Date(Date.parse("2026-12-18T12:00:00.000Z") - 50 * 60_000);
 	utimesSync(claim, old, old);
-	t.advance(0);
-	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "d", input: { command: "comfy-run job.json" } }), undefined);
+	const blocked = await t.fire("tool_call", { toolName: "bash", toolCallId: "a", input: { command: "comfy-run job.json" } }) as { block: boolean; reason: string };
+	assert.equal(blocked.block, true);
+	assert.match(blocked.reason, /gpu is held by roster-hold render/);
+
+	writeFileSync(claim, JSON.stringify({ sessionId: "c-9", name: "old session", since: "2026-12-18T11:00:00.000Z" }));
+	utimesSync(claim, old, old);
+	assert.ok(await t.fire("tool_call", { toolName: "bash", toolCallId: "b", input: { command: "comfy-run job.json" } }));
+	t.advance(46_000);
+	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "c", input: { command: "comfy-run job.json" } }), undefined);
 	assert.equal(JSON.parse(readFileSync(claim, "utf8")).sessionId, "pi:p-1");
 	assert.equal(existsSync(`${claim}.taking`), false);
 	await t.fire("session_shutdown");
 	assert.equal(existsSync(claim), false);
 });
-

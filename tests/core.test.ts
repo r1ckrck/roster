@@ -5,7 +5,7 @@ import {
   mergeConfig, normPath, parseCard, parseConfig, parseDuration, parseGitStatus, parseMachineCard, parseRegistryEntry, peerLine,
   relPath, renderBoard, renderMachineNote, renderStartNote, snapshot, standingHolds, wakeText,
 } from '../hooks/core.ts'
-import type { Card, Hold, MachineCard, MachinePeer, MachineRun, Peer } from '../hooks/core.ts'
+import type { Card, ClaimSigns, Hold, MachineCard, MachinePeer, MachineRun, Peer } from '../hooks/core.ts'
 
 const NOW = Date.parse('2026-10-21T12:00:00.000Z')
 const ago = (ms: number) => new Date(NOW - ms).toISOString()
@@ -337,19 +337,27 @@ describe('machine', () => {
   })
   test('a claim stands while its owner lives; it can be taken over once the owner is gone or the person freed it', () => {
     const lock = { sessionId: 'c1', name: 'comfy-pc', since: ago(10 * 60_000) }
-    const live = new Set(['c1'])
-    expect(isLockStale(lock, 0, live, new Set(), undefined, NOW)).toBe(false)
-    expect(isLockStale(lock, 0, new Set(['other']), new Set(), undefined, NOW)).toBe(true)
+    const sign = (over: Partial<ClaimSigns> = {}): ClaimSigns => ({ liveIds: new Set(['other']), freshCards: new Set(), freedAt: undefined, now: NOW, pidAlive: null, earlierLook: null, ...over })
+    const twoLooks = { earlierLook: { mtimeMs: 0, at: NOW - 50_000 } }
+    expect(isLockStale(lock, 0, sign({ liveIds: new Set(['c1']), ...twoLooks }))).toBe(false)
+    expect(isLockStale(lock, 0, sign(twoLooks))).toBe(true)
+    // One look is not enough, nor two looks less than 45 s apart, nor a file refreshed between them.
+    expect(isLockStale(lock, 0, sign())).toBe(false)
+    expect(isLockStale(lock, 0, sign({ earlierLook: { mtimeMs: 0, at: NOW - 10_000 } }))).toBe(false)
+    expect(isLockStale(lock, 5, sign(twoLooks))).toBe(false)
     // A claim made a moment ago stands even before its owner shows anywhere.
-    expect(isLockStale({ ...lock, since: ago(10_000) }, 0, new Set(['other']), new Set(), undefined, NOW)).toBe(false)
-    // Two signs it is gone: a fresh machine card keeps it, even when the session list misses its owner.
-    expect(isLockStale(lock, 0, new Set(['other']), new Set(['c1']), undefined, NOW)).toBe(false)
-    expect(isLockStale(lock, 0, null, new Set(['c1']), undefined, NOW)).toBe(false)
-    expect(isLockStale(lock, 0, null, new Set(), undefined, NOW)).toBe(true)
-    expect(isLockStale(lock, 0, live, new Set(), ago(60_000), NOW)).toBe(true)
-    expect(isLockStale(null, NOW - 120_000, live, new Set(), undefined, NOW)).toBe(true)
-    expect(isLockStale(null, NOW - 10_000, live, new Set(), undefined, NOW)).toBe(false)
+    expect(isLockStale({ ...lock, since: ago(10_000) }, 0, sign(twoLooks))).toBe(false)
+    // A fresh machine card keeps it, even when the session list misses its owner.
+    expect(isLockStale(lock, 0, sign({ freshCards: new Set(['c1']), ...twoLooks }))).toBe(false)
+    expect(isLockStale(lock, 0, sign({ liveIds: null, freshCards: new Set(['c1']), ...twoLooks }))).toBe(false)
+    // Its process on this host decides at once, either way, whatever the file's age.
+    expect(isLockStale(lock, 0, sign({ pidAlive: true, ...twoLooks }))).toBe(false)
+    expect(isLockStale(lock, 0, sign({ liveIds: new Set(['c1']), pidAlive: false }))).toBe(true)
+    expect(isLockStale(lock, 0, sign({ liveIds: new Set(['c1']), freedAt: ago(60_000) }))).toBe(true)
+    expect(isLockStale(null, NOW - 120_000, sign())).toBe(true)
+    expect(isLockStale(null, NOW - 10_000, sign())).toBe(false)
   })
+
   test('a machine card parses and fills what is missing', () => {
     expect(parseMachineCard(JSON.stringify({ sessionId: 's', name: 'n', holds: [{ resource: 'gpu' }], waiting: [{ resource: 'gpu', since: ago(1) }] }))?.holds).toEqual([])
     expect(parseMachineCard('{}')).toBe(null)

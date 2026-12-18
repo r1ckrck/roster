@@ -1,7 +1,7 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
-  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
@@ -13,7 +13,7 @@ import { checkApi, endSession, list as hallList, markShown, openHall, send as ha
 import type { Hall } from './hall.ts'
 import type { Message } from './hall-types.ts'
 import type {
-  Card, Config, Hold, Lock, MachineCard, MachinePeer, MachineRun, Peer, Ready, RegistryEntry, Run, Snapshot, Wait, WakeReason,
+  Card, ClaimSigns, Config, Hold, Lock, MachineCard, MachinePeer, MachineRun, Peer, Ready, RegistryEntry, Run, Snapshot, Wait, WakeReason,
 } from './core.ts'
 
 type $ = EngineInterface
@@ -71,6 +71,11 @@ type State = {
   /** Commands of this session running now, per machine resource: the hold ends with the last. */
   running: Map<string, number>
   pid: string | undefined
+  /** This machine's short name and this OS user: written into claims, so a taker on this host can check the process. */
+  host: string
+  user: string
+  /** The claim file times this session has seen: path → the time, and when it first saw it. */
+  looks: Map<string, { mtimeMs: number; at: number }>
   ticking: boolean
   machineWritten: boolean
   nudged: Set<string>
@@ -267,7 +272,29 @@ function persist($: $, s: State): Promise<void> {
 
 
 const lockPath = (s: State, resource: string) => `${s.lockDir}/${resource}.json`
-const lockBody = (s: State, now: number) => JSON.stringify({ sessionId: s.sessionId, name: s.name, since: iso(now) })
+const lockBody = (s: State, now: number) => JSON.stringify({
+  sessionId: s.sessionId, name: s.name, since: iso(now), ...(Number(s.pid) > 0 ? { pid: Number(s.pid) } : {}), host: s.host, user: s.user,
+})
+
+/** Whether a process runs, by `ps`, which answers for any user's; null where it can't be told (Windows). */
+async function isPidAlive($: $, s: State, pid: number): Promise<boolean | null> {
+  if (s.isWin) return null
+  try {
+    const r = await $.process.run(['ps', '-p', String(pid)], { timeoutMs: 3_000 })
+    return r.exitCode === 0 ? true : r.exitCode === 1 ? false : null
+  } catch {
+    return null
+  }
+}
+
+/** What this session knows about a claim's holder, and its look at the file, for isLockStale. */
+async function signsOf($: $, s: State, path: string, lock: Lock | null, mtimeMs: number, resource: string, now: number, ids = s.liveIds, fresh = s.freshCards): Promise<ClaimSigns> {
+  const seen = s.looks.get(path)
+  const earlierLook = seen?.mtimeMs === mtimeMs ? seen : null
+  if (!earlierLook) s.looks.set(path, { mtimeMs, at: now })
+  const pidAlive = lock?.pid && lock.host === s.host ? await isPidAlive($, s, lock.pid) : null
+  return { liveIds: ids, freshCards: fresh, freedAt: s.freed[resource], now, pidAlive, earlierLook }
+}
 
 /**
  * Claims a one-at-a-time resource: the claim file is created only where absent,
@@ -287,8 +314,8 @@ async function claimLock($: $, s: State, resource: string): Promise<Lock | null>
     if (!stat) continue
     const owner = parseLock(await readText($, path))
     if (owner?.sessionId === s.sessionId) { s.locks.set(resource, stat.version ?? -1); return null }
-    if (!isLockStale(owner, stat.mtimeMs, s.liveIds, s.freshCards, s.freed[resource], now)) return owner ?? unknown(now)
-    if (!(await takeOver($, s, path, (o, m) => isLockStale(o, m, s.liveIds, s.freshCards, s.freed[resource], now)))) return owner ?? unknown(now)
+    if (!isLockStale(owner, stat.mtimeMs, await signsOf($, s, path, owner, stat.mtimeMs, resource, now))) return owner ?? unknown(now)
+    if (!(await takeOver($, s, path, async (o, m) => isLockStale(o, m, await signsOf($, s, path, o, m, resource, now))))) return owner ?? unknown(now)
   }
   return unknown(await $.clock.now())
 }
@@ -303,6 +330,16 @@ async function waitHint($: $, s: State, resource: string): Promise<string> {
   return owner?.sessionId && owner.sessionId !== s.sessionId ? ` ${backgroundWaitHint(lockPath(s, resource), owner.sessionId)}` : ''
 }
 
+/** Clears a crashed taker's guard: moved aside under a name of this session's, removed only if still old; a fresh one is put back. */
+async function clearGuard($: $, s: State, guard: string): Promise<void> {
+  const aside = `${guard}.${s.sessionId}`
+  try { await $.fs.rename(guard, aside) } catch { return }
+  const g = await $.fs.stat(aside).catch(() => null)
+  const text = await readText($, aside)
+  if (g && (await $.clock.now()) - g.mtimeMs <= GUARD_STALE_MS && text !== undefined) await $.fs.write(guard, text, { ifVersion: 0 }).catch(() => null)
+  await $.fs.remove(aside).catch(() => {})
+}
+
 /** A takeover guard left by a taker that crashed is cleared after this long. */
 const GUARD_STALE_MS = 30_000
 
@@ -311,18 +348,18 @@ const GUARD_STALE_MS = 30_000
  * and roster-pi do), and remove the claim only after reading it again, still stale, under the guard. A holder
  * creates without the guard, so the claim is never missing while a live one exists.
  */
-async function takeOver($: $, s: State, path: string, isStale: (owner: Lock | null, mtimeMs: number) => boolean): Promise<boolean> {
+async function takeOver($: $, s: State, path: string, isStale: (owner: Lock | null, mtimeMs: number) => Promise<boolean>): Promise<boolean> {
   const guard = `${path}.taking`
   const made = await $.fs.write(guard, s.sessionId, { ifVersion: 0 }).catch(() => null)
   if (!made?.isSet) {
     const g = await $.fs.stat(guard).catch(() => null)
-    if (g && (await $.clock.now()) - g.mtimeMs > GUARD_STALE_MS) await $.fs.remove(guard).catch(() => {})
+    if (g && (await $.clock.now()) - g.mtimeMs > GUARD_STALE_MS) await clearGuard($, s, guard)
     return false
   }
   try {
     const stat = await $.fs.stat(path).catch(() => null)
     if (!stat) return true
-    if (!isStale(parseLock(await readText($, path)), stat.mtimeMs)) return false
+    if (!(await isStale(parseLock(await readText($, path)), stat.mtimeMs))) return false
     await $.fs.remove(path).catch(() => {})
     return true
   } finally {
@@ -352,7 +389,8 @@ async function otherClaim($: $, s: State, resource: string): Promise<Lock | null
   if (!stat) return null
   const owner = parseLock(await readText($, path))
   if (owner?.sessionId === s.sessionId) return null
-  return isLockStale(owner, stat.mtimeMs, s.liveIds, s.freshCards, s.freed[resource], await $.clock.now()) ? null : owner
+  const now = await $.clock.now()
+  return isLockStale(owner, stat.mtimeMs, await signsOf($, s, path, owner, stat.mtimeMs, resource, now)) ? null : owner
 }
 
 async function releaseLock($: $, s: State, resource: string): Promise<void> {
@@ -466,8 +504,9 @@ async function refreshMachine(
     if (!stat) continue
     const owner = parseLock(await readText($, path))
     if (owner?.sessionId === s.sessionId) continue
-    const isStale = (o: Lock | null, m: number) => isLockStale(o, m, liveIds, fresh, s.freed[e.name.slice(0, -5)], now)
-    if (isStale(owner, stat.mtimeMs)) await takeOver($, s, path, isStale)
+    const resource = e.name.slice(0, -5)
+    const isStale = async (o: Lock | null, m: number) => isLockStale(o, m, await signsOf($, s, path, o, m, resource, now, liveIds, fresh))
+    if (await isStale(owner, stat.mtimeMs)) await takeOver($, s, path, isStale)
   }
 
   for (const card of dead) {
@@ -931,11 +970,9 @@ const HALL_TOOLS = [
       properties: {
         to: { type: 'string', description: 'The full address, person/device/project/name.' },
         body: { type: 'string', description: 'The message.' },
-        toSession: { type: 'string', description: 'One session at the address, when several share it, or the sender you reply to.' },
+        toSession: { type: 'string', description: 'One session there: when several share it, or to reply.' },
         replyTo: { type: 'string', description: 'The id of the message you answer.' },
-        thread: { type: 'string', description: 'The thread to add to; default a new one, or replyTo\'s.' },
         kind: { type: 'string', description: 'A label such as "handoff" or "result" ("result" needs toSession).' },
-        fallThrough: { type: 'boolean', description: 'With toSession: go to any session at the address once that one is offline.' },
       },
       required: ['to', 'body'],
     },
@@ -987,6 +1024,8 @@ async function start($: $, cwd: string, isInteractive: boolean): Promise<State> 
     mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
     running: new Map(), pid: (await $.process.hookEnv().catch(() => ({} as Record<string, string>))).CLAUDE_PID, ticking: false,
     machineWritten: false, nudged: new Set(), hall: null,
+    host: shortHost((await $.process.run(['hostname'], { timeoutMs: 3_000 }).catch(() => null))?.stdout ?? ''),
+    user: (isWin ? await $.env.get('USERNAME') : await $.env.get('USER')) ?? '', looks: new Map(),
   }
   s.hall = await openHall($, home)
   // The machine's claim folder: the same order roster-hold reads it in.
