@@ -11,14 +11,14 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[] }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
 function world(on: On, files: Record<string, string>, dirty = ''): World {
-  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1' }
+  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [] }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
   let seq = 1
@@ -94,7 +94,7 @@ function world(on: On, files: Record<string, string>, dirty = ''): World {
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
   on('ui.toast', ($, e) => { w.toasts.push(e.text); return { value: undefined } })
   on('ui.log', () => ({ value: undefined }))
-  on('tool.register', ($, e) => ({ value: { tool: e.name } }))
+  on('tool.register', ($, e) => { w.tools.push(e.name); return { value: { tool: e.name } } })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('prompt.context', ($, e) => ({ blocks: e.blocks }))
@@ -845,4 +845,138 @@ test('a project resource named like a built-in object property is just a name', 
   expect(own(w).name).toBe('agent-me')
   await $.tool.call({ tool: 'Bash', command: 'make it' })
   expect(JSON.parse(w.files.get(`${LIVE}/runs/constructor.json`) ?? '{}').resource).toBe('constructor')
+})
+
+// ---------- hall ----------
+
+const HALL_CLIENT = `${HOME}/.config/hall/client.json`
+const hallClient = JSON.stringify({ url: 'http://hall.test', tokens: { 'claude-code': 'tok' } })
+
+type FakeHall = { calls: { path: string; body: any }[]; inbox: any[]; acked: string[]; answer?: (path: string, body: any) => { status: number; body: unknown } | undefined }
+
+/** hall on homelab, in memory: it hands each sync this session's unacked messages. */
+function fakeHall(on: On): FakeHall {
+  const h: FakeHall = { calls: [], inbox: [], acked: [] }
+  on('http.fetch', ($, e) => {
+    const path = e.url.replace('http://hall.test', '')
+    const body = e.init?.body ? JSON.parse(e.init.body as string) : null
+    h.calls.push({ path, body })
+    const reply = (status: number, b: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(b) } })
+    const own = h.answer?.(path, body)
+    if (own) return reply(own.status, own.body)
+    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: '9982b474bb57' })
+    if (path === '/v1/sync') {
+      h.acked.push(...(body.ack ?? []))
+      h.inbox = h.inbox.filter(m => !h.acked.includes(m.id))
+      const me = { ...body.card, person: 'r1ckrck', address: `r1ckrck/r1ckrck-mbp/proj/${body.card.name}` }
+      return reply(200, { cursor: String(h.calls.length), snapshot: body.cursor === null, now: '', cards: [me], gone: [], messages: h.inbox })
+    }
+    if (path === '/v1/end') return reply(200, { ok: true })
+    return reply(404, { error: 'not_found', message: path })
+  })
+  return h
+}
+
+const hallMessage = (id: string, body: string) => ({
+  id, thread: id, replyTo: null, kind: null, to: 'r1ckrck/r1ckrck-mbp/proj/agent-me', toSession: null, fallThrough: false,
+  from: { address: 'neha/neha-mac/notes/scribe', sessionId: 'n-9', person: 'neha', device: 'neha-mac', harness: 'pi' },
+  body, state: 'delivered', sentAt: '', deliveredAt: null, ackedAt: null,
+})
+
+test('without a hall client file, roster registers no hall tools and makes no call', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles())
+  const h = fakeHall(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(60_000)
+  expect(w.tools.some(t => ['send', 'list', 'thread'].includes(t))).toBe(false)
+  expect(h.calls).toEqual([])
+})
+
+test('a hall message reaches a busy agent at its next tool call, labelled, once, and is acked', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient, [`${MACHINE}/me-1.json`]: machineCard({ sessionId: 'me-1', name: 'agent-me', root: ROOT, pid: '4242', holds: [{ ...gpuHold(), resource: 'ram' }] }) }))
+  on('tool.call', () => ({ result: 'x' }))
+  const h = fakeHall(on)
+  h.inbox.push(hallMessage('m-1', 'Draft is ready.'))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(30_000)
+  expect(w.tools).toEqual(expect.arrayContaining(['send', 'list', 'thread']))
+  const synced = h.calls.find(c => c.path === '/v1/sync')!.body.card
+  expect(synced.holds.map((x: { scope: string; resource: string }) => `${x.scope}:${x.resource}`)).toContain('machine:ram')
+  const r = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
+  const text = (r.context ?? []).join('\n')
+  expect(text).toContain("[hall message from neha/neha-mac/notes/scribe · person neha (another person's agent) · pi · not typed by your user · body indented]\n  Draft is ready.")
+  await clock.advance(30_000)
+  expect(h.acked).toEqual(['m-1'])
+  const again = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
+  expect((again.context ?? []).join('\n').includes('Draft is ready')).toBe(false)
+})
+
+test('a hall message wakes an idle agent with a submitted prompt', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient, [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle') }))
+  const sent = captureSends(on)
+  const h = fakeHall(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  h.inbox.push(hallMessage('m-2', 'Can you take the render?'))
+  await clock.advance(30_000)
+  expect(sent.filter(m => m.to.includes('me-1')).map(m => m.text).join('\n')).toContain('Can you take the render?')
+  await clock.advance(30_000)
+  expect(h.acked).toEqual(['m-2'])
+})
+
+test('a send to an address with several sessions lists them; the session ends at hall when it closes', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  const h = fakeHall(on)
+  h.answer = path => path === '/v1/messages'
+    ? { status: 409, body: { error: 'ambiguous', message: 'several', candidates: [{ sessionId: 'a-1', harness: 'claude-code', cwd: '/p', lastSeen: 't' }] } }
+    : undefined
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-pc/proj/art', body: 'hi' })
+  expect(String(r.result)).toContain('toSession "a-1"')
+  const sendCall = h.calls.find(c => c.path === '/v1/messages')!
+  expect(sendCall.body).toEqual(expect.objectContaining({ from: 'me-1', to: 'r1ckrck/r1ckrck-pc/proj/art', body: 'hi' }))
+  await $.session.end({ reason: 'other', sessionId: 'me-1', resume: { sessionId: 'me-1' } as never })
+  expect(h.calls.at(-1)).toEqual({ path: '/v1/end', body: { sessionId: 'me-1' } })
+})
+
+test('a subagent\'s tool call and a slash command leave hall messages for the main agent', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  on('tool.call', () => ({ result: 'x' }))
+  const h = fakeHall(on)
+  h.inbox.push(hallMessage('m-3', 'For the main agent.'))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(30_000)
+  const sub = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`), agentId: 'sub-1' } as never)
+  expect((sub.context ?? []).join('\n').includes('For the main agent')).toBe(false)
+  const cmd = await $.prompt.submit({ text: '/clear', command: 'clear', wait: false, origin: { kind: 'composer' } } as never)
+  expect(JSON.stringify(cmd).includes('For the main agent')).toBe(false)
+  const main = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
+  expect((main.context ?? []).join('\n')).toContain('For the main agent.')
+})
+
+test('a message hall hands back after it was shown is acked again, not shown again', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  on('tool.call', () => ({ result: 'x' }))
+  const h = fakeHall(on)
+  h.inbox.push(hallMessage('m-4', 'Once only.'))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(30_000)
+  await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
+  // hall missed the ack (it came under an id before a /clear) and hands the message back.
+  h.acked.length = 0
+  h.answer = (path, body) => path === '/v1/sync' && !(body.ack ?? []).length
+    ? { status: 200, body: { cursor: 'c', snapshot: false, now: '', cards: [], gone: [], messages: [hallMessage('m-4', 'Once only.')] } }
+    : undefined
+  await clock.advance(30_000)
+  h.answer = undefined
+  await clock.advance(30_000)
+  expect(h.acked).toContain('m-4')
+  const again = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
+  expect((again.context ?? []).join('\n').includes('Once only')).toBe(false)
 })

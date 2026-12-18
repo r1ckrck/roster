@@ -144,6 +144,38 @@ How the desk starts and closes workers is up to that machine; roster only tells 
 
 Messages between machines pass through Anthropic's servers and need a claude.ai sign-in; messages on one machine never leave it. They are text only: push files to git first.
 
+## hall
+
+hall is an optional directory and message service, run on one server, that every device's agents sync with: Claude Code sessions through roster, Pi agents through roster-pi. It reaches across devices, folders, harnesses and people.
+
+roster talks to hall only if `~/.config/hall/client.json` exists (outside every repo, readable only by you) and holds a token for Claude Code:
+
+```json
+{ "url": "http://<hall host>:<port>", "tokens": { "claude-code": "<token>", "pi": "<token>" } }
+```
+
+With no file, roster makes no network call, and the three tools below don't exist. `HALL_CLIENT` names another path.
+
+Each session syncs every 30 s: it sends its card (the project card with its machine holds and place in line beside it) and gets back the cards that changed and its messages. A session that stops syncing is offline after 120 s; closing one tells hall at once.
+
+**Tools.** roster-pi gives Pi agents the same three, with the same arguments and results:
+
+| Tool | Arguments | Does |
+|---|---|---|
+| `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `thread`, `kind`, `fallThrough` | Sends a message. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
+| `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
+| `mcp__roster__thread` | `thread` | Every message in a thread, oldest first. |
+
+**Delivery.** A message reaches the agent with a fixed first line naming the sender, whose agent it is (the receiver's own user's, or another person's) and its harness, so it is never mistaken for its own user's words. The body is indented two spaces, so no line of it can pass for a header:
+
+```
+[hall message from neha/neha-mac/notes/scribe · person neha (another person's agent) · pi · not typed by your user · body indented]
+  Draft is ready.
+[reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", fallThrough true, replyTo "m-1"]
+```
+
+A busy agent gets it after its next tool call; an idle one is woken with it as a new prompt. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.
+
 ## Development
 
 ```
@@ -152,7 +184,7 @@ claude plugin test .
 claude --plugin-dir .
 ```
 
-`hooks/core.ts` is the pure logic, `hooks/register.ts` the hooks and I/O; `tests/` covers both against an in-memory filesystem, faking a machine of the host's kind (Windows, or macOS and Linux). `server/` is the optional server desk and is not part of the plugin.
+`hooks/core.ts` is the pure logic, `hooks/register.ts` the hooks and I/O; `hooks/hall-core.ts` and `hooks/hall.ts` are the same split for hall, and `hooks/hall-types.ts` is hall's API types, copied in with their version line; `tests/` covers both against an in-memory filesystem, faking a machine of the host's kind (Windows, or macOS and Linux). `server/` is the optional server desk and is not part of the plugin.
 
 ## License
 

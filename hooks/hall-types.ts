@@ -1,0 +1,106 @@
+// hall api v1, from hall/src/types.ts@9982b474bb57
+// Clients copy this file in, pinned. Keep the first line: its hash is what /v1/health calls "api".
+
+export type Harness = "claude-code" | "pi";
+
+export type Hold = {
+  scope: "project" | "machine";
+  resource: string;
+  since: string;
+  [field: string]: unknown;
+};
+
+export type Waiting = {
+  resource: string;
+  since: string;
+  [field: string]: unknown;
+};
+
+export type Card = {
+  sessionId: string;
+  name: string;
+  project: string;
+  root: string;
+  cwd: string;
+  configDir: string;
+  status: string;
+  startedAt: string;
+  ready?: "ready" | "wip" | null;
+  humanAt?: string | null;
+  notes?: string[];
+  changed?: string[];
+  changedTotal?: number;
+  holds?: Hold[];
+  waiting?: Waiting[];
+  pid?: string | number;
+  // Set by hall, ignored in requests.
+  person?: string;
+  device?: string;
+  harness?: Harness;
+  address?: string;
+  lastSeen?: string;
+  online?: boolean;
+};
+
+export type SyncRequest = {
+  card: Card;
+  cursor: string | null;
+  ack?: string[];
+  scope?: "mine" | "all";
+};
+
+export type SyncResponse = {
+  cursor: string;
+  snapshot: boolean;
+  now: string;
+  cards: Card[];
+  gone: string[];
+  messages: Message[];
+};
+
+export type SendRequest = {
+  id: string;
+  from: string;
+  to: string;
+  toSession?: string;
+  fallThrough?: boolean;
+  thread?: string;
+  replyTo?: string;
+  kind?: string;
+  body: string;
+};
+
+export type SendResponse = {
+  id: string;
+  state: "delivered" | "queued";
+  to: string;
+  toSession: string | null;
+};
+
+export type MessageState = "queued" | "delivered" | "acked" | "expired";
+
+export type Message = {
+  id: string;
+  thread: string;
+  replyTo: string | null;
+  kind: string | null;
+  from: { address: string; sessionId: string; person: string; device: string; harness: Harness };
+  to: string;
+  toSession: string | null;
+  fallThrough: boolean;
+  body: string;
+  state: MessageState;
+  sentAt: string;
+  deliveredAt: string | null;
+  ackedAt: string | null;
+};
+
+export type ErrorCode =
+  | "bad_request" | "unauthorized" | "forbidden" | "not_found" | "unknown_address"
+  | "ambiguous" | "too_large" | "invalid";
+
+export type ErrorBody = { error: ErrorCode; message: string; candidates?: Candidate[] };
+
+export type Candidate = { sessionId: string; harness: Harness; cwd: string; lastSeen: string };
+
+export type Health = { ok: true; version: string; api: string };

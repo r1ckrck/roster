@@ -8,6 +8,10 @@ import {
   parseRun, pathKey, queueBlock, relPath, renderBoard, renderMachineBoard, renderMachineNote, renderStartNote, sharedNote,
   shorten, snapshot, wakeText,
 } from './core.ts'
+import { hallCard, messagesText } from './hall-core.ts'
+import { checkApi, endSession, list as hallList, markShown, openHall, send as hallSend, sync as hallSync, thread as hallThread, unshow } from './hall.ts'
+import type { Hall } from './hall.ts'
+import type { Message } from './hall-types.ts'
 import type {
   Card, Config, Hold, Lock, MachineCard, MachinePeer, MachineRun, Peer, Ready, RegistryEntry, Run, Snapshot, Wait, WakeReason,
 } from './core.ts'
@@ -70,6 +74,8 @@ type State = {
   ticking: boolean
   machineWritten: boolean
   nudged: Set<string>
+  /** hall on homelab, or null when this device has no client file for it. */
+  hall: Hall | null
 }
 
 let S: State | null = null
@@ -117,12 +123,9 @@ async function send($: $, sessionId: string, text: string): Promise<boolean> {
  */
 async function wakeSelf($: $, s: State, text: string): Promise<boolean> {
   if (!s.isInteractive || s.status !== 'idle') return false
-  try {
-    const r = await $.prompt.submit({ text })
-    return !(r && typeof r === 'object' && 'drop' in r && r.drop)
-  } catch {
-    return false
-  }
+  // The tick must keep its heartbeat: a submit still pending after a moment has been taken.
+  const submitted = $.prompt.submit({ text }).then(r => !(r && typeof r === 'object' && 'drop' in r && r.drop), () => false)
+  return Promise.race([submitted, $.clock.sleep(2_000).then(() => true, () => true)])
 }
 
 /** Removes a file only while it is the version just read: true for the one session whose removal landed. */
@@ -593,10 +596,12 @@ async function releaseMachineHold($: $, s: State, resource: string, ok: boolean 
 const drainAll = (s: State) => drainNotices([...s.personal.splice(0), ...s.queue.splice(0)])
 
 /** A tool result with this session's queued notices (and any lines of its own) after it. */
-function withNotes<R extends ToolCallResult>(s: State, r: R, extra: string[] = []): R {
-  if (r.deny !== undefined) return r
+function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: string }, r: R, extra: string[] = []): R {
+  // A subagent's result never reaches the main agent: notices and messages wait for the main loop.
+  if (r.deny !== undefined || e.agentId) return extra.length && e.agentId ? { ...r, context: [...(r.context ?? []), extra.join('\n')] } : r
   const queued = drainAll(s)
-  const lines = [...extra, ...(queued ? [queued] : [])]
+  const arrived = takeHallMessages($, s)
+  const lines = [...extra, ...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null)] : [])]
   return lines.length ? { ...r, context: [...(r.context ?? []), lines.join('\n')] } : r
 }
 
@@ -727,6 +732,12 @@ async function answerWait($: $, s: State, input: Record<string, unknown>, signal
 async function answerTool($: $, s: State, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<string> {
   if (tool === TOOL_NAMES.board) return board($, s)
   if (tool === TOOL_NAMES.wait) return answerWait($, s, input, signal)
+  if (s.hall && tool === 'mcp__roster__send') {
+    const now = await $.clock.now()
+    return hallSend($, s.hall, s.sessionId, input, crypto.randomUUID(), hallCardOf(s, now))
+  }
+  if (s.hall && tool === 'mcp__roster__list') return hallList($, s.hall, input, s.sessionId, await $.clock.now())
+  if (s.hall && tool === 'mcp__roster__thread') return hallThread($, s.hall, input)
 
   if (tool === TOOL_NAMES.hold || tool === TOOL_NAMES.release) {
     const named = typeof input.resource === 'string' ? input.resource.trim() : ''
@@ -870,6 +881,45 @@ const TOOLS = [
   },
 ]
 
+/** Registered only where hall is set up, so a device without it pays nothing for them. */
+const HALL_TOOLS = [
+  {
+    name: 'send',
+    description: 'Messages an agent through hall: on another device, in another folder, a Pi agent, or another person\'s agent. Addresses are person/device/project/name (list shows them). Replies arrive as hall messages.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'The full address, person/device/project/name.' },
+        body: { type: 'string', description: 'The message.' },
+        toSession: { type: 'string', description: 'One session at the address, when several share it, or the sender you reply to.' },
+        replyTo: { type: 'string', description: 'The id of the message you answer.' },
+        thread: { type: 'string', description: 'The thread to add to; default a new one, or replyTo\'s.' },
+        kind: { type: 'string', description: 'A label such as "handoff" or "result" ("result" needs toSession).' },
+        fallThrough: { type: 'boolean', description: 'With toSession: go to any session at the address once that one is offline.' },
+      },
+      required: ['to', 'body'],
+    },
+  },
+  {
+    name: 'list',
+    description: 'Lists agents in hall: address, harness, status, holds and session id. Default: your own person\'s online sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: ['mine', 'all'], description: 'all: other people\'s sessions too.' },
+        project: { type: 'string' },
+        device: { type: 'string' },
+        online: { type: 'boolean', description: 'false: sessions seen in the last 7 days but offline now.' },
+      },
+    },
+  },
+  {
+    name: 'thread',
+    description: 'Shows every message in a hall thread, oldest first.',
+    inputSchema: { type: 'object', properties: { thread: { type: 'string', description: 'The id of the thread\'s first message.' } }, required: ['thread'] },
+  },
+]
+
 async function start($: $, cwd: string, isInteractive: boolean): Promise<State> {
   const isWin = (await $.env.get('OS')) === 'Windows_NT'
   const home = normPath((isWin ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '')
@@ -896,8 +946,9 @@ async function start($: $, cwd: string, isInteractive: boolean): Promise<State> 
     freedPath: `${configDir}/roster/freed.json`,
     mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
     running: new Map(), pid: (await $.process.hookEnv().catch(() => ({} as Record<string, string>))).CLAUDE_PID, ticking: false,
-    machineWritten: false, nudged: new Set(),
+    machineWritten: false, nudged: new Set(), hall: null,
   }
+  s.hall = await openHall($, home)
 
   // A reload of the module keeps the cards: pick up where it was.
   const prior = parseCard((await readText($, `${liveDir}/${sessionId}.json`)) ?? '')
@@ -950,6 +1001,30 @@ async function checkIgnored($: $, s: State): Promise<void> {
   } catch { /* nothing to say */ }
 }
 
+const hallCardOf = (s: State, now: number) => hallCard(cardOf(s, now), { holds: s.mholds, waiting: s.waiting, pid: s.pid })
+
+/** Takes hall's waiting messages out for the agent; they are acked at the next sync. */
+function takeHallMessages($: $, s: State): Message[] {
+  const h = s.hall
+  if (!h?.inbox.length) return []
+  const ms = h.inbox.splice(0)
+  markShown(h, ms)
+  // The ack goes now, not at the next tick: a reload or an exit in between would show them again.
+  void $.clock.now().then(now => hallSync($, h, hallCardOf(s, now))).catch(() => {})
+  return ms
+}
+
+/** Syncs with hall, ends the ids this session had before a /clear, and wakes an idle agent with what arrived. */
+async function hallTick($: $, s: State): Promise<void> {
+  const h = s.hall
+  if (!h || !(await hallSync($, h, hallCardOf(s, await $.clock.now())))) return
+  for (const id of s.priorIds) await endSession($, h, id, 5_000)
+  if (!h.inbox.length || !s.isInteractive || s.status !== 'idle') return
+  const ms = h.inbox.splice(0)
+  markShown(h, ms)
+  if (!(await wakeSelf($, s, messagesText(ms, h.person)))) unshow(h, ms)
+}
+
 async function tick($: $, s: State): Promise<void> {
   if (S !== s || s.ticking) return
   s.ticking = true
@@ -966,6 +1041,7 @@ async function tick($: $, s: State): Promise<void> {
       if (!(await wakeSelf($, s, overdueNudge(h, now)))) s.personal.push(overdueNudge(h, now))
     }
     await persist($, s)
+    await hallTick($, s)
   } finally {
     s.ticking = false
   }
@@ -994,6 +1070,10 @@ export const register: Register = (on, options) => {
       const s = await start($, e.cwd, e.isInteractive !== false)
       S = s
       for (const t of TOOLS) await $.tool.register(t)
+      if (s.hall) {
+        for (const t of HALL_TOOLS) await $.tool.register(t)
+        void checkApi($, s.hall).then(() => hallTick($, s)).catch(() => {})
+      }
       await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free gpu" frees a machine resource.' })
       s.tick = $.clock.every(TICK_MS, () => { void tick($, s).catch(() => {}) })
       await checkIgnored($, s)
@@ -1026,7 +1106,11 @@ export const register: Register = (on, options) => {
       void persist($, s)
     }
     const queued = drainAll(s)
-    return next(queued ? { ...e, context: [...(e.context ?? []), queued] } : e)
+    const arrived = e.origin.kind === 'plugin' || e.command ? [] : takeHallMessages($, s)
+    const extra = [...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null)] : [])]
+    const r = await next(extra.length ? { ...e, context: [...(e.context ?? []), ...extra] } : e)
+    if (arrived.length && r && typeof r === 'object' && 'drop' in r && r.drop && s.hall) unshow(s.hall, arrived)
+    return r
   }).catch(($, e, next) => next(e))
 
   on('session.receive', async ($, e, next) => {
@@ -1063,7 +1147,7 @@ export const register: Register = (on, options) => {
       const path = e.tool === 'NotebookEdit' ? e.notebook_path : e.file_path
       const r = await next(e)
       const rel = r.deny === undefined && !r.isError ? relPath(path, s.gitTop, s.isWin) : null
-      if (!rel || rel.startsWith('.claude/live/')) return withNotes(s, r)
+      if (!rel || rel.startsWith('.claude/live/')) return withNotes($, s, e, r)
       const k = s.isWin ? rel.toLowerCase() : rel
       const same = (f: string) => (s.isWin ? f.toLowerCase() : f) === k
       s.edited = [...s.edited.filter(f => !same(f)), rel]
@@ -1077,7 +1161,7 @@ export const register: Register = (on, options) => {
         heads.push(`roster: ${p.name} also has uncommitted changes in ${rel}. Both can edit it; re-read before a large rewrite.`)
       }
       void persist($, s)
-      return withNotes(s, r, heads)
+      return withNotes($, s, e, r, heads)
     }
 
     if (e.tool === 'Bash' || e.tool === 'PowerShell') {
@@ -1088,7 +1172,7 @@ export const register: Register = (on, options) => {
       if (!resources.length && !machine.take.length && !machine.stop.length) {
         const r = await next(e)
         if (touchesGit) { await refreshChanged($, s); void persist($, s) }
-        return withNotes(s, r)
+        return withNotes($, s, e, r)
       }
 
       await refresh($, s, true)
@@ -1179,7 +1263,7 @@ export const register: Register = (on, options) => {
         for (const t of takes) {
           if (ran && ok && t.how === 'started') warnings.push(`roster: you hold ${t.resource} on this machine until its stop command runs, or you call ${TOOL_NAMES.release}.`)
         }
-        return withNotes(s, r, warnings)
+        return withNotes($, s, e, r, warnings)
       } finally {
         if (!isBackground || !ran) {
           for (const resource of acquired) await releaseHold($, s, resource, ok, ran)
@@ -1210,7 +1294,7 @@ export const register: Register = (on, options) => {
       }
     }
 
-    return withNotes(s, await next(e))
+    return withNotes($, s, e, await next(e))
   }).catch(($, e, next) => (e.tool.startsWith('mcp__roster__') && !next.called ? { result: 'roster: that failed; try again, or read the cards directly.' } : next(e)))
 
   on('session.end', async ($, e, next) => {
@@ -1229,6 +1313,7 @@ export const register: Register = (on, options) => {
         s.mpeers = await readMachinePeersQuick($, s, await $.clock.now())
         for (const r of resources) await wakeWaiters($, s, r, s.name, 'ended').catch(() => {})
       }
+      if (s.hall) await endSession($, s.hall, s.sessionId)
       for (const h of [...s.holds]) await releaseHold($, s, h.resource, null, true)
       const own = `${s.liveDir}/${s.sessionId}.json`
       await writing

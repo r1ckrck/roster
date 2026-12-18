@@ -1,0 +1,162 @@
+// hall: the shared directory and messages on homelab. The calls; register.ts decides when.
+import type { EngineInterface } from 'claude-code'
+import {
+  END_TIMEOUT_MS, HALL_API, SYNC_TIMEOUT_MS, applySync, errorText, parseClient, renderCards, renderThread, sendInput, sendText,
+} from './hall-core.ts'
+import type { HallClient, View } from './hall-core.ts'
+import type { Card, Health, Message, SendResponse, SyncResponse } from './hall-types.ts'
+
+type $ = EngineInterface
+
+export type Hall = {
+  client: HallClient
+  cursor: string | null
+  view: View
+  /** Returned by hall and not yet shown to the agent, oldest first. */
+  inbox: Message[]
+  /** Ids shown to the agent: acked at the next sync, and never shown twice. */
+  shown: Set<string>
+  ack: string[]
+  /** Session ids this session synced under; an earlier one (before a /clear) is ended once the new one syncs. */
+  synced: Set<string>
+  ended: Set<string>
+  /** This session's address and person, from its own card in a sync's answer. */
+  address: string | null
+  person: string | null
+  /** The sync under way, which a send waits for rather than racing. */
+  inflight: Promise<boolean> | null
+  /** Why the last call failed, as the agent and the log read it; null after a success. */
+  lastError: string | null
+}
+
+/** hall for this session, or null: without a client file and a token for this harness, roster never calls it. */
+export async function openHall($: $, home: string): Promise<Hall | null> {
+  const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
+  const client = parseClient(await $.fs.read(path).catch(() => undefined))
+  if (!client) return null
+  return { client, cursor: null, view: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null }
+}
+
+async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
+  const r = await $.http.fetch(`${h.client.url}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${h.client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    timeoutMs,
+  })
+  let data: T | null = null
+  try { data = JSON.parse(r.text) as T } catch { data = null }
+  return { status: r.status, data }
+}
+
+/** Says in the debug log when hall serves another api than the copied types. */
+export async function checkApi($: $, h: Hall): Promise<void> {
+  try {
+    const { data } = await call<Health>($, h, 'GET', '/v1/health', undefined, SYNC_TIMEOUT_MS)
+    if (data?.api && data.api !== HALL_API) $.ui.log(`roster: hall serves api ${data.api}; roster was built for ${HALL_API}.`)
+  } catch { /* the next sync says whether hall is there */ }
+}
+
+/** Records a failure once in the debug log, and keeps it for the agent's next send. */
+function failed($: $, h: Hall, why: string): false {
+  if (h.lastError !== why) $.ui.log(`roster: hall sync failed: ${why}`)
+  h.lastError = why
+  return false
+}
+
+/** The tick's one call: this card and the acks in; changed cards and this session's messages out. False when it failed. */
+export function sync($: $, h: Hall, card: Card): Promise<boolean> {
+  h.inflight ??= syncNow($, h, card).finally(() => { h.inflight = null })
+  return h.inflight
+}
+
+async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
+  const ack = h.ack.slice()
+  try {
+    const { status, data } = await call<SyncResponse & { error?: string; message?: string }>(
+      $, h, 'POST', '/v1/sync', { card, cursor: h.cursor, ack }, SYNC_TIMEOUT_MS,
+    )
+    if (status !== 200 || !data?.cursor) return failed($, h, `${status}${data?.error ? ` ${data.error}` : ''}${data?.message ? `: ${data.message}` : ''}`)
+    h.ack = h.ack.filter(id => !ack.includes(id))
+    h.cursor = data.cursor
+    h.view = applySync(h.view, data)
+    const own = h.view.get(card.sessionId)
+    h.address = own?.address ?? h.address
+    h.person = own?.person ?? h.person
+    for (const m of data.messages) {
+      // Shown already, yet back: hall missed the ack (sent under an id before a /clear). Ack it again.
+      if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id) }
+      else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m)
+    }
+    h.synced.add(card.sessionId)
+    h.lastError = null
+    return true
+  } catch (err) {
+    return failed($, h, `not reachable (${String(err)})`)
+  }
+}
+
+/** Marks messages as shown to the agent: they are acked at the next sync. */
+export function markShown(h: Hall, ms: readonly Message[]): void {
+  for (const m of ms) {
+    h.shown.add(m.id)
+    h.ack.push(m.id)
+  }
+}
+
+/** Puts messages back for the next chance, when what carried them never reached the agent. */
+export function unshow(h: Hall, ms: readonly Message[]): void {
+  const ids = new Set(ms.map(m => m.id))
+  for (const id of ids) h.shown.delete(id)
+  h.ack = h.ack.filter(id => !ids.has(id))
+  h.inbox.unshift(...ms.filter(m => !h.inbox.some(x => x.id === m.id)))
+}
+
+/** Ends a session at hall; best effort, since a session that stops syncing drops out after 120 s anyway. */
+export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = END_TIMEOUT_MS): Promise<void> {
+  if (h.ended.has(sessionId)) return
+  h.ended.add(sessionId)
+  await call($, h, 'POST', '/v1/end', { sessionId }, timeoutMs).catch(() => {})
+}
+
+export async function send($: $, h: Hall, from: string, input: Record<string, unknown>, newId: string, card: Card): Promise<string> {
+  const req = sendInput(input)
+  if (typeof req === 'string') return req
+  if (!h.synced.has(from) && !(await sync($, h, card))) return `hall: nothing was sent: ${h.lastError ?? 'hall did not answer'}.`
+  // The same id twice: a send that timed out after hall stored it is not sent again.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { status, data } = await call<SendResponse & { error?: string; message?: string }>(
+        $, h, 'POST', '/v1/messages', { id: newId, from, ...req }, SYNC_TIMEOUT_MS,
+      )
+      return status === 200 && data ? sendText(data) : errorText(status, data)
+    } catch (err) {
+      if (attempt) return `hall: did not answer twice (${String(err)}); the message may or may not have arrived.`
+    }
+  }
+}
+
+export async function list($: $, h: Hall, input: Record<string, unknown>, mine: string, now: number): Promise<string> {
+  const q = new URLSearchParams()
+  for (const k of ['scope', 'project', 'device']) if (typeof input[k] === 'string' && input[k]) q.set(k, input[k] as string)
+  if (input.online === false) q.set('online', 'false')
+  try {
+    const { status, data } = await call<{ cards: Card[] }>($, h, 'GET', `/v1/cards${q.toString() ? `?${q}` : ''}`, undefined, SYNC_TIMEOUT_MS)
+    if (status !== 200 || !data) return errorText(status, data as never)
+    return renderCards(data.cards, now, mine)
+  } catch (err) {
+    return `hall: not reachable (${String(err)}).`
+  }
+}
+
+export async function thread($: $, h: Hall, input: Record<string, unknown>): Promise<string> {
+  const id = typeof input.thread === 'string' ? input.thread.trim() : ''
+  if (!id) return 'hall: give the thread, the id of its first message.'
+  try {
+    const { status, data } = await call<{ messages: Message[] }>($, h, 'GET', `/v1/threads/${encodeURIComponent(id)}`, undefined, SYNC_TIMEOUT_MS)
+    if (status !== 200 || !data) return errorText(status, data as never)
+    return renderThread(data.messages)
+  } catch (err) {
+    return `hall: not reachable (${String(err)}).`
+  }
+}

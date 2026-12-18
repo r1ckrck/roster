@@ -6,7 +6,7 @@ A Claude Code mod (plugin) that lets agents see each other: in one folder throug
 
 | Folder | Holds |
 |---|---|
-| `hooks/` | `core.ts`: pure logic, no `$` or I/O. `register.ts`: the hooks and all I/O. |
+| `hooks/` | `core.ts`: pure logic, no `$` or I/O. `register.ts`: the hooks and all I/O. `hall-core.ts` and `hall.ts`: the same split for hall sync and messages. `hall-types.ts`: hall's API types, copied from the hall repo; keep its first line, whose hash hall's `/v1/health` reports. |
 | `tests/` | `claude plugin test` suites for both, against an in-memory machine of the host's OS. |
 | `server/` | The optional server desk (`srv-*` scripts, systemd units). Published, but not part of the plugin. |
 | `.claude-plugin/` | `plugin.json` (name, version, settings) and the repo's own `marketplace.json`. |
