@@ -1020,9 +1020,13 @@ async function hallTick($: $, s: State): Promise<void> {
   if (!h || !(await hallSync($, h, hallCardOf(s, await $.clock.now())))) return
   for (const id of s.priorIds) await endSession($, h, id, 5_000)
   if (!h.inbox.length || !s.isInteractive || s.status !== 'idle') return
+  // Taken out so nothing else shows them, but acked only once the prompt carrying them is in: the tick does not wait.
   const ms = h.inbox.splice(0)
-  markShown(h, ms)
-  if (!(await wakeSelf($, s, messagesText(ms, h.person)))) unshow(h, ms)
+  for (const m of ms) h.shown.add(m.id)
+  void $.prompt.submit({ text: messagesText(ms, h.person) }).then(
+    r => (r && typeof r === 'object' && 'drop' in r && r.drop ? unshow(h, ms) : h.ack.push(...ms.map(m => m.id))),
+    () => unshow(h, ms),
+  )
 }
 
 async function tick($: $, s: State): Promise<void> {
