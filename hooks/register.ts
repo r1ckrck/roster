@@ -84,6 +84,8 @@ type State = {
 }
 
 let S: State | null = null
+/** start() failed this session: roster stays off, and its tools say so. */
+let isOff = false
 let writing: Promise<void> = Promise.resolve()
 
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -1163,11 +1165,12 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       S?.tick?.cancel()
-      S = null
+      isOff = false
       // Tools first, before any slow start-up work: a session that remote control connects to claude.ai
       // fixes its tool list early, and tools registered after that never reach the model.
+      for (const t of TOOLS) await $.tool.register(t)
       const hall = await openHall($, (await homeOf($)).home)
-      for (const t of hall ? [...TOOLS, ...HALL_TOOLS] : TOOLS) await $.tool.register(t)
+      if (hall) for (const t of HALL_TOOLS) await $.tool.register(t)
       const s = await start($, e.cwd, e.isInteractive !== false, hall)
       S = s
       if (s.hall) void checkApi($, s.hall).then(() => hallTick($, s)).catch(() => {})
@@ -1176,6 +1179,7 @@ export const register: Register = (on, options) => {
       await checkIgnored($, s)
     } catch (err) {
       S = null
+      isOff = true
       $.ui.log(`roster: could not start, so it stays off this session: ${String(err)}`)
     }
     return r
@@ -1234,7 +1238,10 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const s = S
-    if (!s) return e.tool.startsWith('mcp__roster__') ? { result: 'roster is still starting, or could not start in this session: try again in a few seconds.' } : next(e)
+    if (!s) {
+      if (!e.tool.startsWith('mcp__roster__')) return next(e)
+      return { result: isOff ? 'roster is off in this session: it could not start (the debug log says why).' : 'roster is still starting: try again in a few seconds.' }
+    }
 
     if (e.tool.startsWith('mcp__roster__')) {
       return { result: await answerTool($, s, e.tool, e as unknown as Record<string, unknown>, next.signal) }
