@@ -100,5 +100,33 @@ if [ ! -f "$SRV_SESSIONS/$pid.json" ]; then
   echo "worker did not start (screen above)" >&2; exit 6
 fi
 printf 'pid=%s\nprocStart=%s\n' "$pid" "$(awk '{print $22}' "/proc/$pid/stat")" >> "$rec"
+
+# Where hall is set up, the name goes out only once the worker is in hall's directory, so a message
+# sent to it at once finds it. Up to SRV_HALL_WAIT seconds; past that, the name goes out anyway.
+if [ -f "$SRV_HALL_CLIENT" ]; then
+  python3 -I - "$SRV_HALL_CLIENT" "$SRV_SESSIONS/$pid.json" "$SRV_HALL_WAIT" <<'EOF' >&2 || true
+import json, sys, time, urllib.request
+client, session_file, wait = sys.argv[1], sys.argv[2], float(sys.argv[3])
+try:
+    c = json.load(open(client))
+    url, token = c['url'].rstrip('/'), c['tokens']['claude-code']
+    sid = json.load(open(session_file))['sessionId']
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(0)
+end = time.time() + wait
+while time.time() < end:
+    try:
+        req = urllib.request.Request(f'{url}/v1/cards', headers={'Authorization': f'Bearer {token}'})
+        cards = json.load(urllib.request.urlopen(req, timeout=5))['cards']
+        card = next((x for x in cards if x.get('sessionId') == sid), None)
+        if card:
+            print(f"hall: online as {card.get('address')}")
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+print('hall: the worker has not synced yet; messages to it through hall may be refused for a moment')
+EOF
+fi
 srv_log "spawn $name pid=$pid dir=$dir from=$from multi=$multi"
 echo "$name"

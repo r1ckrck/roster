@@ -26,6 +26,8 @@ SRV_SESSIONS=$SRV_CONFIG_DIR/sessions
 SRV_TRUST_FILE=${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}
 SRV_TRUST_FILE=${SRV_TRUST_FILE:-$HOME/.claude.json}
 SRV_LOG=$SRV_STATE/srv.log
+SRV_HALL_CLIENT=${SRV_HALL_CLIENT:-$HOME/.config/hall/client.json}  # hall: spawn waits for the worker's first sync
+SRV_HALL_WAIT=${SRV_HALL_WAIT:-45}                 # seconds
 
 umask 002
 mkdir -p "$SRV_STATE"
