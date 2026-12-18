@@ -30,6 +30,11 @@ check "a live holder's 50-minute-old claim is not taken (a machine that slept)" 
 kill $SP; sleep 3
 check "take's claim goes when its process ends" '[ ! -e "$D/gpu.json" ]'
 
+sleep 60 & SP=$!
+"$RH" --dir "$D" take gpu --pid $SP --as 'training: lora-v2'
+check "--as names the holder exactly" 'grep -q "\"name\":\"training: lora-v2\"" "$D/gpu.json"'
+kill $SP; sleep 3
+
 # pid 1 stands for another user's live process; Git Bash has no MSYS process 1.
 if [ "$(uname -o 2>/dev/null)" != Msys ]; then
   printf '{"sessionId":"process:%s:1","name":"daemon","since":"2026-12-18T10:00:00.000Z","pid":1,"host":"%s","user":"nobody-else"}' "$host" "$host" > "$D/gpu.json"

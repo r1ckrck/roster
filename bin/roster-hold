@@ -2,13 +2,15 @@
 # roster-hold: take a one-at-a-time machine resource (such as gpu) from a script, through the same
 # claim file roster's sessions use, so a script and an agent never both hold it.
 #
-#   roster-hold <resource> [--note TEXT] [--wait SECONDS] -- <command...>
+#   roster-hold <resource> [--as NAME | --note TEXT] [--wait SECONDS] -- <command...>
 #       Takes the resource, runs the command, frees it when the command ends (or is killed).
-#   roster-hold take <resource> [--pid PID] [--note TEXT] [--wait SECONDS]
+#   roster-hold take <resource> [--pid PID] [--as NAME | --note TEXT] [--wait SECONDS]
 #       Takes it and keeps it while process PID runs (default: the calling shell), for a hold that
 #       outlives one command, such as a serving profile; free it with `roster-hold release`.
 #   roster-hold release <resource>
 #       Frees a hold this host's roster-hold took.
+# --as names the holder exactly, as agents and status pages show it (such as "training: lora-v2");
+# without it the holder is "roster-hold <note, else the command>".
 #
 # Exit codes: 0 taken (or released); in the run form the command's own code, since roster-hold becomes the
 # command; 3 held by someone else; 2 usage.
@@ -58,10 +60,11 @@ resource="${1:-}"; shift || true
 [[ "$resource" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || die "name the resource, such as gpu"
 resource=$(printf '%s' "$resource" | tr '[:upper:]' '[:lower:]')
 
-note="" wait_s=0 pid=$PPID
+note="" as="" wait_s=0 pid=$PPID
 while [ $# -gt 0 ]; do
   case "$1" in
     --note) note="${2:-}"; shift 2 ;;
+    --as) as="${2:-}"; shift 2 ;;
     --wait) wait_s="${2:-0}"; shift 2 ;;
     --pid) pid="${2:-}"; shift 2 ;;
     --) shift; break ;;
@@ -133,7 +136,7 @@ since() {
 # exactly as long as the command, whatever kills which.
 [ "$mode" = take ] || pid=$$
 owner="process:$host:$pid"
-label="roster-hold ${note:-${*:-$resource}}"
+label=${as:-"roster-hold ${note:-${*:-$resource}}"}
 label=$(printf '%s' "$label" | tr -d '"\\' | cut -c1-80)
 mkdir -p "$dir" 2>/dev/null
 
