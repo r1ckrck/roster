@@ -102,7 +102,8 @@ is_stale() {
   local p; p=$(field pid)
   if [ -n "$p" ] && [ "$(field host)" = "$host" ]; then ! alive "$p"; return; fi
   local m; m=$(mtime_of "$path")
-  if [ "$m" != "$look_m" ]; then look_m=$m; look_at=$(date +%s); return 1; fi
+  # Two looks 45 s to 2 min apart: a look from before the machine slept is too old to count.
+  if [ "$m" != "$look_m" ] || [ $(( $(date +%s) - look_at )) -gt 120 ]; then look_m=$m; look_at=$(date +%s); return 1; fi
   [ $(( $(date +%s) - look_at )) -ge 45 ]
 }
 

@@ -30,9 +30,12 @@ check "a live holder's 50-minute-old claim is not taken (a machine that slept)" 
 kill $SP; sleep 3
 check "take's claim goes when its process ends" '[ ! -e "$D/gpu.json" ]'
 
-printf '{"sessionId":"process:%s:1","name":"daemon","since":"2026-12-18T10:00:00.000Z","pid":1,"host":"%s","user":"nobody-else"}' "$host" "$host" > "$D/gpu.json"
-"$RH" --dir "$D" release gpu 2>/dev/null; code=$?
-check "another user's live hold can't be released" '[ $code = 3 ] && [ -e "$D/gpu.json" ]'
+# pid 1 stands for another user's live process; Git Bash has no MSYS process 1.
+if [ "$(uname -o 2>/dev/null)" != Msys ]; then
+  printf '{"sessionId":"process:%s:1","name":"daemon","since":"2026-12-18T10:00:00.000Z","pid":1,"host":"%s","user":"nobody-else"}' "$host" "$host" > "$D/gpu.json"
+  "$RH" --dir "$D" release gpu 2>/dev/null; code=$?
+  check "another user's live hold can't be released" '[ $code = 3 ] && [ -e "$D/gpu.json" ]'
+fi
 
 printf '{"sessionId":"old","name":"old session","since":"2026-12-18T10:00:00.000Z"}' > "$D/gpu.json"; backdate 10
 "$RH" --dir "$D" gpu -- true 2>/dev/null; code=$?

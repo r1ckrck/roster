@@ -437,11 +437,13 @@ test("a crashed holder's card is removed and whoever is in line is told", async 
   const sent = captureSends(on)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   expect(w.files.has(`${MACHINE}/dead-1.json`)).toBe(false)
-  // Claims whose owners are gone go too, card or not, so background waits watching them end.
-  expect(w.files.has(`${HOME}/.claude/roster/locks/gpu.json`)).toBe(false)
+  // Claims whose owners are gone go too, card or not, so background waits watching them end:
+  // at once when its process is known to have ended (not on Windows, where it can't be checked).
+  if (!WIN) expect(w.files.has(`${HOME}/.claude/roster/locks/gpu.json`)).toBe(false)
   // With no process to check, it goes only once this session has seen it unrefreshed for 45 s.
   expect(w.files.has(`${HOME}/.claude/roster/locks/vram.json`)).toBe(true)
   await clock.advance(60_000)
+  expect(w.files.has(`${HOME}/.claude/roster/locks/gpu.json`)).toBe(false)
   expect(w.files.has(`${HOME}/.claude/roster/locks/vram.json`)).toBe(false)
   expect(sent.length).toBe(1)
   expect(sent[0]?.text).toContain("gpu is free now (old-render's session ended)")
@@ -568,11 +570,13 @@ test('a fresh claim by another session blocks the gpu before its card shows it',
 })
 
 test('a claim left by a session that is gone is taken over, and only one claim exists', async ($, on) => {
-  mock.clock(on, { now: T0 })
+  const clock = mock.clock(on, { now: T0 })
   const w = world(on, machineFiles({ [`${LOCKS}/gpu.json`]: lockFor('dead-1', 'old', T0 - 10 * 60_000, 9001) }))
   let claim: unknown = null
   on('tool.call', () => { claim = JSON.parse(w.files.get(`${LOCKS}/gpu.json`) ?? 'null'); return { result: { stdout: '', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  // On Windows its process can't be checked: the claim goes after two looks 45 s apart.
+  if (WIN) await clock.advance(46_000)
   await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
   expect((claim as { sessionId: string }).sessionId).toBe('me-1')
   expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(false)
@@ -1037,7 +1041,7 @@ test('a takeover in progress elsewhere keeps others off the stale claim; a guard
   expect(w.files.has(claim)).toBe(true)
   // The other taker crashed: its guard ages out, is cleared, and the next try takes the claim.
   w.mtimes.set(`${claim}.taking`, T0 - 60_000)
-  await clock.advance(1_000)
+  await clock.advance(WIN ? 46_000 : 1_000)
   await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
   const again = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
   expect(String(again.result)).toContain('hold gpu')
@@ -1047,6 +1051,8 @@ test('a takeover in progress elsewhere keeps others off the stale claim; a guard
 
 test('a claim whose process still runs on this host stands however old its file: the machine slept', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
+  // Windows: processes aren't checked; the two-look window covers a sleep instead (core.test.ts).
+  if (WIN) return
   const claim = `${SHARED_LOCKS}/gpu.json`
   const rendering = JSON.stringify({ sessionId: 'process:testhost:777', name: 'roster-hold render', since: new Date(T0 - 60 * 60_000).toISOString(), pid: 777, host: 'testhost' })
   const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }), [claim]: rendering }))

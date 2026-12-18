@@ -773,6 +773,8 @@ export function parseLock(text: string | undefined): Lock | null {
 
 /** How long a taker watches a claim file stay unrefreshed, on its own clock, before it counts as stale. */
 export const TWO_LOOK_MS = 45_000
+/** A first look older than this no longer counts: it may come from before the machine slept. */
+export const LOOK_MAX_MS = 120_000
 
 /** What a taker knows about a claim's holder besides the claim itself. */
 export type ClaimSigns = {
@@ -791,7 +793,8 @@ export type ClaimSigns = {
  * on this host, has ended. A process that still runs keeps it, however old the file (a machine that slept).
  * Otherwise, past the grace a new claim gets, its owner is gone when it is missing from the session list
  * (when that can be read), has no machine card written in the last few minutes, and this taker has seen the
- * claim file go unrefreshed for TWO_LOOK_MS on its own clock (holders rewrite it every 30 s).
+ * claim file go unrefreshed between two looks TWO_LOOK_MS to LOOK_MAX_MS apart on its own clock (holders
+ * rewrite it every 30 s; a look from before a sleep is too old to count).
  * An unreadable claim past the grace is stale too.
  */
 export function isLockStale(lock: Lock | null, mtimeMs: number, sign: ClaimSigns): boolean {
@@ -802,7 +805,7 @@ export function isLockStale(lock: Lock | null, mtimeMs: number, sign: ClaimSigns
   if (sign.pidAlive !== null) return !sign.pidAlive
   if (sign.liveIds?.has(lock.sessionId) || sign.freshCards.has(lock.sessionId)) return false
   const look = sign.earlierLook
-  return look !== null && look.mtimeMs === mtimeMs && sign.now - look.at >= TWO_LOOK_MS
+  return look !== null && look.mtimeMs === mtimeMs && sign.now - look.at >= TWO_LOOK_MS && sign.now - look.at <= LOOK_MAX_MS
 }
 
 export function sharedNote(holders: readonly MachineHolder[], now: number): string {

@@ -4,7 +4,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { TWO_LOOK_MS, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
+import { LOOK_MAX_MS, TWO_LOOK_MS, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
 import { END_TIMEOUT_MS, SYNC_TIMEOUT_MS, applySync, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, sendInput, sendText } from "./lib/hall-core.ts";
 import type { HallClient, View } from "./lib/hall-core.ts";
@@ -135,7 +135,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			if (alive !== null) return !alive;
 		}
 		const seen = st.looks.get(path);
-		if (seen?.mtimeMs !== mtimeMs) { st.looks.set(path, { mtimeMs, at: env.now() }); return false; }
+		if (seen?.mtimeMs !== mtimeMs || env.now() - seen.at > LOOK_MAX_MS) { st.looks.set(path, { mtimeMs, at: env.now() }); return false; }
 		return env.now() - seen.at >= TWO_LOOK_MS;
 	}
 

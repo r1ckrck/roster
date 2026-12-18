@@ -1,7 +1,7 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
-  WAIT_MAX_MIN, FIRST_CLAIM_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, LOOK_MAX_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
@@ -290,7 +290,7 @@ async function isPidAlive($: $, s: State, pid: number): Promise<boolean | null> 
 /** What this session knows about a claim's holder, and its look at the file, for isLockStale. */
 async function signsOf($: $, s: State, path: string, lock: Lock | null, mtimeMs: number, resource: string, now: number, ids = s.liveIds, fresh = s.freshCards): Promise<ClaimSigns> {
   const seen = s.looks.get(path)
-  const earlierLook = seen?.mtimeMs === mtimeMs ? seen : null
+  const earlierLook = seen?.mtimeMs === mtimeMs && now - seen.at <= LOOK_MAX_MS ? seen : null
   if (!earlierLook) s.looks.set(path, { mtimeMs, at: now })
   const pidAlive = lock?.pid && lock.host === s.host ? await isPidAlive($, s, lock.pid) : null
   return { liveIds: ids, freshCards: fresh, freedAt: s.freed[resource], now, pidAlive, earlierLook }

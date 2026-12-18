@@ -345,6 +345,8 @@ describe('machine', () => {
     expect(isLockStale(lock, 0, sign())).toBe(false)
     expect(isLockStale(lock, 0, sign({ earlierLook: { mtimeMs: 0, at: NOW - 10_000 } }))).toBe(false)
     expect(isLockStale(lock, 5, sign(twoLooks))).toBe(false)
+    // A first look from before a sleep, over 2 minutes ago, does not count.
+    expect(isLockStale(lock, 0, sign({ earlierLook: { mtimeMs: 0, at: NOW - 150_000 } }))).toBe(false)
     // A claim made a moment ago stands even before its owner shows anywhere.
     expect(isLockStale({ ...lock, since: ago(10_000) }, 0, sign(twoLooks))).toBe(false)
     // A fresh machine card keeps it, even when the session list misses its owner.
