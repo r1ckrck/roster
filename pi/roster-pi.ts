@@ -15,6 +15,8 @@ const GUARD_STALE_MS = 30_000;
 /** A body longer than this (about 2K tokens) goes to the spill folder, with its first lines and a pointer. */
 export const SPILL_CHARS = 8_000;
 const SPILL_HEAD_LINES = 20;
+/** The head's own cap: one long line (a log line, minified JSON) would otherwise be the whole body. */
+const SPILL_HEAD_CHARS = 1_000;
 const SEND_TOOL = "hall_send";
 
 /** The parts of Pi's extension API roster-pi uses. */
@@ -230,8 +232,14 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			return m;
 		}
 		const lines = m.body.split("\n");
+		let head = lines.slice(0, SPILL_HEAD_LINES).join("\n");
+		if (head.length > SPILL_HEAD_CHARS) {
+			const cut = head.slice(0, SPILL_HEAD_CHARS);
+			const at = Math.max(cut.lastIndexOf("\n"), cut.lastIndexOf(" "));
+			head = `${at > SPILL_HEAD_CHARS / 2 ? cut.slice(0, at) : cut} …`;
+		}
 		const pointer = `Full output (${lines.length} lines, about ${Math.round(m.body.length / 4)} tokens): ${path}. Read it with offset and limit if you need more.`;
-		return { ...m, body: [...lines.slice(0, SPILL_HEAD_LINES), pointer].join("\n") };
+		return { ...m, body: `${head}\n${pointer}` };
 	}
 
 	/** Hands waiting messages to Pi as a new turn: only while idle, since an aborted run drops queued follow-ups. */

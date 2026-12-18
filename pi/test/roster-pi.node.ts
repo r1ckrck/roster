@@ -141,6 +141,18 @@ test("a busy session gets its messages when its run settles, and a long body goe
 	await t.fire("session_shutdown");
 });
 
+test("a long body on one line is cut to about 1,000 characters before the pointer", async () => {
+	const t = setup();
+	t.hall.inbox.push(message("m-5", `${"filler ".repeat(1700)}SPILLWORD`));
+	await t.fire("session_start");
+	await t.settle();
+	assert.equal(t.sent.length, 1);
+	assert.ok(t.sent[0]!.content.length < 1_600, `delivered ${t.sent[0]!.content.length} characters`);
+	assert.match(t.sent[0]!.content, /filler …\n {2}Full output \(1 lines, about \d+ tokens\): .*hall-m-5\.txt/);
+	assert.ok(!t.sent[0]!.content.includes("SPILLWORD"));
+	await t.fire("session_shutdown");
+});
+
 test("a gpu command takes the shared claim, with its process, and frees it when the call ends", async () => {
 	const t = setup();
 	await t.fire("session_start");
