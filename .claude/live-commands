@@ -1,2 +1,2 @@
 # A push publishes: origin pushes to the public GitHub repo, and every device takes it on its next plugin update.
-^git push\b
+\bgit(\s+-[Cc]\s+("[^"]*"|'[^']*'|\S+))*\s+push\b
