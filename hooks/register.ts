@@ -1021,9 +1021,14 @@ const HALL_TOOLS = [
  * Workers, scripts and `claude -p` runs never carry it. Not checked on Windows (no desks there).
  */
 async function isRemoteSpawnOf($: $, s: State): Promise<boolean> {
-  if (s.isInteractive || s.isWin || !s.pid) return false
+  // An interactive session wakes anyway; it is checked only for a fixed name.
+  const wantsName = !!(await $.env.get('ROSTER_NAME'))
+  if ((s.isInteractive && !wantsName) || s.isWin || !s.pid) return false
   const r = await $.process.run(['ps', '-ww', '-o', 'args=', '-p', s.pid], { timeoutMs: 3_000 }).catch(() => null)
-  if (r?.exitCode !== 0) { $.ui.log('roster: this session\'s command line could not be read: it is treated as a script, not woken, and keeps its own name'); return false }
+  if (r?.exitCode !== 0) {
+    if (wantsName) $.ui.log('roster: ROSTER_NAME is set, but this session\'s command line could not be read: it keeps its own name')
+    return false
+  }
   return /\s--sdk-url[\s=]/.test(r.stdout)
 }
 

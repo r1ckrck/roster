@@ -880,6 +880,15 @@ test('a second session the desk\'s server spawns keeps its own name while the de
   expect(JSON.stringify(await $.tool.call({ tool: 'mcp__roster__board' }))).toContain('homelab-desk')
 })
 
+test('a desk Claude Code reports as interactive still takes ROSTER_NAME', async ($, on) => {
+  if (WIN) return
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles(), '', { ROSTER_NAME: 'homelab-desk' })
+  w.args = 'claude --print --sdk-url https://api.test/v1/code/sessions/cse_3'
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect(own(w).name).toBe('homelab-desk')
+})
+
 test('ROSTER_NAME inherited by a worker or script below a desk is not its name', async ($, on) => {
   mock.clock(on, { now: T0 })
   const w = world(on, baseFiles(), '', { ROSTER_NAME: 'homelab-desk' })
