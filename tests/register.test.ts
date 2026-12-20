@@ -1037,6 +1037,17 @@ test('a mirrored brief and its result go to hall as mirrors, the result in the b
   expect(sends[1].thread).toBe(briefId)
 })
 
+test('a mirror is refused while hall is an older api, which would deliver it', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  const h = fakeHall(on)
+  h.answer = path => (path === '/v1/health' ? { status: 200, body: { ok: true, version: '0.1.0', api: '9982b474bb57' } } : undefined)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', mirror: true })
+  expect(String(r.result)).toContain('does not take mirrors yet')
+  expect(h.calls.some(c => c.path === '/v1/messages')).toBe(false)
+})
+
 test('a send to an address with several sessions lists them; the session ends at hall when it closes', async ($, on) => {
   mock.clock(on, { now: T0 })
   world(on, machineFiles({ [HALL_CLIENT]: hallClient }))

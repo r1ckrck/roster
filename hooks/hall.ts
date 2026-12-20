@@ -29,6 +29,8 @@ export type Hall = {
   inflight: Promise<boolean> | null
   /** Why the last call failed, as the agent and the log read it; null after a success. */
   lastError: string | null
+  /** The api /v1/health reported at start, null until it answers. */
+  api: string | null
 }
 
 /** hall for this session, or null: without a client file and a token for this harness, roster never calls it. */
@@ -36,7 +38,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null }
+  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, api: null }
 }
 
 async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
@@ -55,6 +57,7 @@ async function call<T>($: $, h: Hall, method: string, path: string, body: unknow
 export async function checkApi($: $, h: Hall): Promise<void> {
   try {
     const { data } = await call<Health>($, h, 'GET', '/v1/health', undefined, SYNC_TIMEOUT_MS)
+    h.api = data?.api ?? null
     if (data?.api && data.api !== HALL_API) $.ui.log(`roster: hall serves api ${data.api}; roster was built for ${HALL_API}.`)
   } catch { /* the next sync says whether hall is there */ }
 }
@@ -125,6 +128,9 @@ export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = E
 export async function send($: $, h: Hall, from: string, input: Record<string, unknown>, newId: string, card: Card): Promise<string> {
   const req = sendInput(input, id => h.threads.get(id))
   if (typeof req === 'string') return req
+  // An older hall ignores the flag and delivers the copy: a mirror goes only to the api it was built for.
+  if (req.mirror && h.api === null) await checkApi($, h)
+  if (req.mirror && h.api !== HALL_API) return `hall: nothing was sent: this hall (api ${h.api ?? 'unknown'}) does not take mirrors yet, and would deliver it.`
   if (!h.synced.has(from) && !(await sync($, h, card))) return `hall: nothing was sent: ${h.lastError ?? 'hall did not answer'}.`
   // The same id twice: a send that timed out after hall stored it is not sent again.
   for (let attempt = 0; ; attempt++) {
