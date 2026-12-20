@@ -137,6 +137,7 @@ export function sendInput(input: Record<string, unknown>, threadOf: (id: string)
   if (!to || to.split('/').length !== 4) return 'hall: give to as a full address, person/device/project/name (the list tool shows them).'
   if (!body.trim()) return 'hall: give a body.'
   if (new TextEncoder().encode(body).length > MAX_BODY) return `hall: the body is over ${MAX_BODY / 1024} KiB.`
+  if (input.mirror !== undefined && typeof input.mirror !== 'boolean') return 'hall: mirror is true or false; nothing was sent.'
   const replyTo = str('replyTo')
   // A reply joins the thread of the message it answers; one unknown here started its own thread.
   const thread = replyTo ? threadOf(replyTo) ?? replyTo : undefined

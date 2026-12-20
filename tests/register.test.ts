@@ -1046,6 +1046,10 @@ test('a mirror is refused while hall is an older api, which would deliver it', a
   const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', mirror: true })
   expect(String(r.result)).toContain('does not take mirrors yet')
   expect(h.calls.some(c => c.path === '/v1/messages')).toBe(false)
+  // hall is upgraded while the session runs: the next mirror goes.
+  h.answer = (path, body) => path === '/v1/messages' ? { status: 200, body: { id: body.id, state: 'mirrored', to: body.to, toSession: null } } : undefined
+  const r2 = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', mirror: true })
+  expect(String(r2.result)).toContain('never delivered')
 })
 
 test('a send to an address with several sessions lists them; the session ends at hall when it closes', async ($, on) => {

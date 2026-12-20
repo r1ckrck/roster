@@ -125,12 +125,16 @@ export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = E
   await call($, h, 'POST', '/v1/end', { sessionId }, timeoutMs).catch(() => {})
 }
 
+/** hall api 9982b474bb57 (0.1) ignores the mirror flag and would deliver the copy; every later api takes it. */
+const takesMirrors = (api: string | null) => api !== null && api !== '9982b474bb57'
+
 export async function send($: $, h: Hall, from: string, input: Record<string, unknown>, newId: string, card: Card): Promise<string> {
   const req = sendInput(input, id => h.threads.get(id))
   if (typeof req === 'string') return req
   // An older hall ignores the flag and delivers the copy: a mirror goes only to the api it was built for.
-  if (req.mirror && h.api === null) await checkApi($, h)
-  if (req.mirror && h.api !== HALL_API) return `hall: nothing was sent: this hall (api ${h.api ?? 'unknown'}) does not take mirrors yet, and would deliver it.`
+  // Checked again while it is unknown or old: hall may have been upgraded since.
+  if (req.mirror && !takesMirrors(h.api)) await checkApi($, h)
+  if (req.mirror && !takesMirrors(h.api)) return `hall: nothing was sent: this hall (api ${h.api ?? 'unknown'}) does not take mirrors yet, and would deliver it.`
   if (!h.synced.has(from) && !(await sync($, h, card))) return `hall: nothing was sent: ${h.lastError ?? 'hall did not answer'}.`
   // The same id twice: a send that timed out after hall stored it is not sent again.
   for (let attempt = 0; ; attempt++) {
@@ -167,6 +171,8 @@ export async function thread($: $, h: Hall, input: Record<string, unknown>): Pro
   try {
     const { status, data } = await call<{ messages: Message[] }>($, h, 'GET', `/v1/threads/${encodeURIComponent(id)}`, undefined, SYNC_TIMEOUT_MS)
     if (status !== 200 || !data) return errorText(status, data as never)
+    // A reply to any message read here joins its thread.
+    for (const m of data.messages) h.threads.set(m.id, m.thread)
     return renderThread(data.messages)
   } catch (err) {
     return `hall: not reachable (${String(err)}).`

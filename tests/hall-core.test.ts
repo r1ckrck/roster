@@ -74,7 +74,9 @@ describe('hall', () => {
     // A reply to a message not seen here (one this session sent before a restart) starts from it: hall's thread is the first id.
     expect(sendInput({ to: 'a/b/c/d', body: 'done', replyTo: 'brief-1', kind: 'result', mirror: true }))
       .toEqual({ to: 'a/b/c/d', body: 'done', replyTo: 'brief-1', thread: 'brief-1', kind: 'result', mirror: true })
-    expect(sendInput({ to: 'a/b/c/d', body: 'hi', mirror: 'yes' })).toEqual({ to: 'a/b/c/d', body: 'hi' })
+    // A mirror that isn't a boolean is refused, never sent as an ordinary, delivered message.
+    expect(sendInput({ to: 'a/b/c/d', body: 'hi', mirror: 'true' })).toContain('mirror is true or false')
+    expect(sendInput({ to: 'a/b/c/d', body: 'hi', mirror: false })).toEqual({ to: 'a/b/c/d', body: 'hi' })
   })
 
   test('a send result names the message id; a mirror says it is never delivered', () => {
