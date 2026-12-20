@@ -164,7 +164,7 @@ Each session syncs every 30 s: it sends its card (the project card with its mach
 
 | Tool (Claude Code) | Arguments | Does |
 |---|---|---|
-| `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `kind` | Sends a message. A reply (`replyTo`) joins the thread of the message it answers. With `toSession` it goes to that session while it is online, then to any session at the address. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
+| `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `kind`, `mirror` | Sends a message, and names its id. `mirror` records it in the thread only, never delivered (a copy of what went another way, such as a baton handoff). A reply (`replyTo`) joins the thread of the message it answers. With `toSession` it goes to that session while it is online, then to any session at the address. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
 | `mcp__roster__thread` | `thread` | Every message in a thread, oldest first. |
 

@@ -991,6 +991,7 @@ const HALL_TOOLS = [
         toSession: { type: 'string', description: 'One session there: when several share it, or to reply.' },
         replyTo: { type: 'string', description: 'The id of the message you answer.' },
         kind: { type: 'string', description: 'A label such as "handoff" or "result" ("result" needs toSession).' },
+        mirror: { type: 'boolean', description: 'Record it in the thread only, never delivered (a copy of what went another way).' },
       },
       required: ['to', 'body'],
     },

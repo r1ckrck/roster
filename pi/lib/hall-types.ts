@@ -1,4 +1,4 @@
-// hall api v1, from hall/src/types.ts@9982b474bb57
+// hall api v1, from hall/src/types.ts@e3839c40130b
 // Clients copy this file in, pinned. Keep the first line: its hash is what /v1/health calls "api".
 
 export type Harness = "claude-code" | "pi";
@@ -67,17 +67,18 @@ export type SendRequest = {
   thread?: string;
   replyTo?: string;
   kind?: string;
+  mirror?: boolean;
   body: string;
 };
 
 export type SendResponse = {
   id: string;
-  state: "delivered" | "queued";
+  state: "delivered" | "queued" | "mirrored";
   to: string;
   toSession: string | null;
 };
 
-export type MessageState = "queued" | "delivered" | "acked" | "expired";
+export type MessageState = "queued" | "delivered" | "acked" | "expired" | "mirrored";
 
 export type Message = {
   id: string;

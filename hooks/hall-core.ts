@@ -3,7 +3,7 @@ import type { Card as RosterCard, Hold as RosterHold, Wait } from './core.ts'
 import type { Card, Candidate, Hold, Message, SendResponse, SyncResponse } from './hall-types.ts'
 
 /** The api hash of hall-types.ts's first line; /v1/health's `api` must match it. */
-export const HALL_API = '9982b474bb57'
+export const HALL_API = 'e3839c40130b'
 export const HALL_HARNESS = 'claude-code'
 export const SYNC_TIMEOUT_MS = 5_000
 export const END_TIMEOUT_MS = 700
@@ -108,9 +108,11 @@ export function renderThread(ms: readonly Message[]): string {
 }
 
 export function sendText(r: SendResponse): string {
+  const id = ` Message id ${r.id}.`
+  if (r.state === 'mirrored') return `hall: recorded in the thread for ${r.to}; shown there, never delivered.${id}`
   return r.state === 'delivered'
-    ? `hall: sent to ${r.to}${r.toSession ? ` (session ${r.toSession})` : ''}; it is shown at the session's next sync, within 30s.`
-    : `hall: queued for ${r.to}: nobody is online there; the first session there to come online gets it.`
+    ? `hall: sent to ${r.to}${r.toSession ? ` (session ${r.toSession})` : ''}; it is shown at the session's next sync, within 30s.${id}`
+    : `hall: queued for ${r.to}: nobody is online there; the first session there to come online gets it.${id}`
 }
 
 /** What a refused call tells the agent: several sessions at an address, no such address, or the reason. */
@@ -128,7 +130,7 @@ export function errorText(status: number, body: { error?: string; message?: stri
  * message it answers (`threadOf`, from the messages this session was shown); naming a session means
  * that session while it is online, then any session at the address (fallThrough).
  */
-export function sendInput(input: Record<string, unknown>, threadOf: (id: string) => string | undefined = () => undefined): { to: string; body: string; toSession?: string; replyTo?: string; thread?: string; kind?: string; fallThrough?: boolean } | string {
+export function sendInput(input: Record<string, unknown>, threadOf: (id: string) => string | undefined = () => undefined): { to: string; body: string; toSession?: string; replyTo?: string; thread?: string; kind?: string; fallThrough?: boolean; mirror?: boolean } | string {
   const str = (k: string) => (typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined)
   const to = str('to')
   const body = typeof input.body === 'string' ? input.body : ''
@@ -136,12 +138,14 @@ export function sendInput(input: Record<string, unknown>, threadOf: (id: string)
   if (!body.trim()) return 'hall: give a body.'
   if (new TextEncoder().encode(body).length > MAX_BODY) return `hall: the body is over ${MAX_BODY / 1024} KiB.`
   const replyTo = str('replyTo')
-  const thread = replyTo ? threadOf(replyTo) : undefined
+  // A reply joins the thread of the message it answers; one unknown here started its own thread.
+  const thread = replyTo ? threadOf(replyTo) ?? replyTo : undefined
   return {
     to, body,
     ...(str('toSession') ? { toSession: str('toSession'), fallThrough: true } : {}),
     ...(replyTo ? { replyTo } : {}),
     ...(thread ? { thread } : {}),
     ...(str('kind') ? { kind: str('kind') } : {}),
+    ...(input.mirror === true ? { mirror: true } : {}),
   }
 }

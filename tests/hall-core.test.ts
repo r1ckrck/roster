@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { applySync, errorText, hallCard, messageText, parseClient, projectOf, sendInput } from '../hooks/hall-core.ts'
+import { applySync, errorText, hallCard, messageText, parseClient, projectOf, sendInput, sendText } from '../hooks/hall-core.ts'
 import type { Card as RosterCard, Hold } from '../hooks/core.ts'
 import type { Card, Message } from '../hooks/hall-types.ts'
 
@@ -71,5 +71,14 @@ describe('hall', () => {
     // A reply names a session and joins the thread of what it answers; the session may go, the reply still lands.
     expect(sendInput({ to: 'a/b/c/d', body: 'hi', toSession: 's', replyTo: 'm-1' }, id => (id === 'm-1' ? 't-1' : undefined)))
       .toEqual({ to: 'a/b/c/d', body: 'hi', toSession: 's', fallThrough: true, replyTo: 'm-1', thread: 't-1' })
+    // A reply to a message not seen here (one this session sent before a restart) starts from it: hall's thread is the first id.
+    expect(sendInput({ to: 'a/b/c/d', body: 'done', replyTo: 'brief-1', kind: 'result', mirror: true }))
+      .toEqual({ to: 'a/b/c/d', body: 'done', replyTo: 'brief-1', thread: 'brief-1', kind: 'result', mirror: true })
+    expect(sendInput({ to: 'a/b/c/d', body: 'hi', mirror: 'yes' })).toEqual({ to: 'a/b/c/d', body: 'hi' })
+  })
+
+  test('a send result names the message id; a mirror says it is never delivered', () => {
+    expect(sendText({ id: 'm-7', state: 'mirrored', to: 'a/b/c/d', toSession: null })).toBe('hall: recorded in the thread for a/b/c/d; shown there, never delivered. Message id m-7.')
+    expect(sendText({ id: 'm-8', state: 'delivered', to: 'a/b/c/d', toSession: null })).toContain('Message id m-8.')
   })
 })

@@ -132,7 +132,10 @@ export async function send($: $, h: Hall, from: string, input: Record<string, un
       const { status, data } = await call<SendResponse & { error?: string; message?: string }>(
         $, h, 'POST', '/v1/messages', { id: newId, from, ...req }, SYNC_TIMEOUT_MS,
       )
-      return status === 200 && data ? sendText(data) : errorText(status, data)
+      if (status !== 200 || !data) return errorText(status, data)
+      // A later reply to this message (replyTo its id) joins its thread.
+      h.threads.set(data.id, req.thread ?? data.id)
+      return sendText(data)
     } catch (err) {
       if (attempt) return `hall: did not answer twice (${String(err)}); the message may or may not have arrived.`
     }

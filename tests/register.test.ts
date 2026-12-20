@@ -924,7 +924,7 @@ function fakeHall(on: On): FakeHall {
     const reply = (status: number, b: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(b) } })
     const own = h.answer?.(path, body)
     if (own) return reply(own.status, own.body)
-    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: '9982b474bb57' })
+    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: 'e3839c40130b' })
     if (path === '/v1/sync') {
       h.acked.push(...(body.ack ?? []))
       h.inbox = h.inbox.filter(m => !h.acked.includes(m.id))
@@ -1018,6 +1018,23 @@ test('a plain claude -p run is not woken by a hall message', async ($, on) => {
   h.inbox.push(hallMessage('m-4', 'Anyone?'))
   await clock.advance(30_000)
   expect(sent.filter(m => m.to.includes('me-1'))).toEqual([])
+})
+
+test('a mirrored brief and its result go to hall as mirrors, the result in the brief\'s thread', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  const h = fakeHall(on)
+  h.answer = (path, body) => path === '/v1/messages'
+    ? { status: 200, body: { id: body.id, state: body.mirror ? 'mirrored' : 'delivered', to: body.to, toSession: null } }
+    : undefined
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const brief = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', kind: 'handoff', mirror: true })
+  const briefId = /Message id (\S+)\./.exec(String(brief.result))?.[1]
+  expect(briefId).toBeTruthy()
+  await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the result', kind: 'result', replyTo: briefId, mirror: true })
+  const sends = h.calls.filter(c => c.path === '/v1/messages').map(c => c.body)
+  expect(sends.map(b => [b.mirror, b.kind])).toEqual([[true, 'handoff'], [true, 'result']])
+  expect(sends[1].thread).toBe(briefId)
 })
 
 test('a send to an address with several sessions lists them; the session ends at hall when it closes', async ($, on) => {
