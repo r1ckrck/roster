@@ -66,6 +66,8 @@ type State = {
 	claims: Map<string, Set<string>>;
 	/** Claim file times this session has seen: path → the time, and when it first saw it. */
 	looks: Map<string, { mtimeMs: number; at: number }>;
+	/** Driven by baton (BATON_TASK): no hall tools, no message turns. */
+	isDriven: boolean;
 	hall: { client: HallClient; cursor: string | null; view: View; threads: Map<string, string>; inbox: Message[]; shown: Set<string>; ack: string[]; person: string | null; synced: boolean; inflight: Promise<boolean> | null } | null;
 	timer: ReturnType<typeof setInterval> | null;
 };
@@ -245,7 +247,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	/** Hands waiting messages to Pi as a new turn: only while idle, since an aborted run drops queued follow-ups. */
 	function deliver(st: State): void {
 		const h = st.hall;
-		if (!h?.inbox.length || !st.ctx.isIdle()) return;
+		if (!h?.inbox.length || !st.ctx.isIdle() || st.isDriven) return;
 		const ms = h.inbox.splice(0);
 		pi.sendMessage(
 			{ customType: "hall", content: messagesText(ms.map(m => spill(st, m)), h.person, SEND_TOOL), display: true },
@@ -275,7 +277,13 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		const lockDir = env.get("ROSTER_LOCK_DIR") ?? config.lockDir ?? join(claudeDir, "roster", "locks");
 		const client = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), "pi");
 		const sessionId = ctx.sessionManager.getSessionId();
+		// Driven by baton over rpc (BATON_TASK): its card and sync stay, but it gets no hall tools and no message
+		// turns, which would run work outside baton's task. Unacked, a message stays with this session, then
+		// goes to the next session at the address once this one ends.
+		const isDriven = !!env.get("BATON_TASK");
+		if (isDriven) pi.setActiveTools?.((pi.getActiveTools?.() ?? []).filter(n => !n.startsWith("hall_")));
 		const st: State = {
+			isDriven,
 			ctx, sessionId, root, config, lockDir, claims: new Map(), looks: new Map(), timer: null,
 			name: pi.getSessionName?.() ?? ctx.sessionManager.getSessionName?.() ?? `${basename(root)}-${sessionId.slice(0, 4)}`,
 			startedAt: iso(env.now()),

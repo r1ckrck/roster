@@ -22,7 +22,7 @@ type Sent = { content: string; deliverAs: string; triggerTurn?: boolean };
 const homes: string[] = [];
 after(() => { for (const h of homes) rmSync(h, { recursive: true, force: true }); });
 
-function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object } = {}) {
+function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env?: Record<string, string> } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "roster-pi-"));
 	homes.push(home);
 	const proj = join(home, "proj");
@@ -52,7 +52,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object } = 
 	const alive = new Set<number>([process.pid]);
 	const env: Env = {
 		pidAlive: pid => alive.has(pid),
-		get: n => ({ HOME: home } as Record<string, string>)[n],
+		get: n => ({ HOME: home, ...opts.env } as Record<string, string>)[n],
 		now: () => now,
 		uuid: () => "u-1",
 		fetch: (async (url: string, init: RequestInit) => {
@@ -94,6 +94,20 @@ test("the copies in lib/ match roster's hooks/", () => {
 	for (const f of ["core.ts", "hall-core.ts", "hall-types.ts"]) {
 		assert.equal(readFileSync(join(here, "..", "lib", f), "utf8"), readFileSync(join(here, "..", "..", "hooks", f), "utf8"), `pi/lib/${f} differs from hooks/${f}: copy it again`);
 	}
+});
+
+test("driven by baton (BATON_TASK), Pi keeps its card and sync but gets no hall tools and no message turns", async () => {
+	const t = setup({ mode: "rpc", env: { BATON_TASK: "task-1" } });
+	t.hall.inbox.push(message("m-9", "Can you look at the logs?"));
+	await t.fire("session_start");
+	await t.settle();
+	await t.fire("agent_settled");
+	await t.settle();
+	assert.ok(t.hall.calls.some(c => c.path === "/v1/sync"), "the card syncs");
+	assert.deepEqual(t.active().filter(n => n.startsWith("hall_")), []);
+	assert.equal(t.sent.length, 0);
+	assert.deepEqual(t.hall.acked, []);
+	await t.fire("session_shutdown");
 });
 
 test("headless, or without a client file, roster-pi makes no call; headless, its tools are off", async () => {
