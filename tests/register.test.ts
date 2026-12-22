@@ -11,14 +11,14 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
 function world(on: On, files: Record<string, string>, dirty = '', env: Record<string, string> = {}): World {
-  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], alive: new Set([4242]) }
+  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], landed: [], alive: new Set([4242]) }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
   let seq = 1
@@ -45,6 +45,7 @@ function world(on: On, files: Record<string, string>, dirty = '', env: Record<st
       const at = versionOf(k)
       if (at !== e.ifVersion) return { value: { isSet: false, version: at } }
       w.files.set(k, e.text)
+      w.landed.push(k)
       return { value: { isSet: true, version: bump(k) } }
     }
     w.files.set(k, e.text)
@@ -90,6 +91,14 @@ function world(on: On, files: Record<string, string>, dirty = '', env: Record<st
     if (cmd === 'git' && sub === 'check-ignore') return done(0)
     if (cmd === 'powershell') { w.files.delete(norm(e.init?.env?.ROSTER_PATH ?? '')); return done(0) }
     if (cmd === 'rm') { w.files.delete(norm(e.argv[2] ?? '')); return done(0) }
+    // As in Claude Code, a chmod moves the file's version.
+    if (cmd === 'chmod') {
+      const k = norm(e.argv[2] ?? '')
+      if (w.files.has(k)) bump(k)
+      // A test can hold the chmod's answer back: the version has moved, and roster has not yet read it.
+      const gates = w.slowChmod
+      return gates ? new Promise(resolve => gates.push(() => resolve(done(0)))) : done(0)
+    }
     if (cmd === 'hostname') { w.toolsAtHostname ??= [...w.tools]; return done(0, 'testhost.local\n') }
     // This session's own command line: CLAUDE_PID is 4242.
     if (cmd === 'ps' && sub === '-ww') return w.args && e.argv[5] === '4242' ? done(0, `${w.args}\n`) : done(1)
@@ -887,7 +896,7 @@ test('two of one session\'s gpu commands at once: the hold lasts until the secon
   expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(false)
 })
 
-test('a claim is made readable by every user, at once and on each refresh', async ($, on) => {
+test('a claim is made readable by every user once; a release or refresh just after it still finds the claim', async ($, on) => {
   // Windows: no modes to set.
   if (WIN) return
   const clock = mock.clock(on, { now: T0 })
@@ -897,8 +906,44 @@ test('a claim is made readable by every user, at once and on each refresh', asyn
   await clock.advance(0)
   const chmods = () => w.ran.filter(a => a[0] === 'chmod' && a[1] === '644' && norm(a[2] ?? '') === `${LOCKS}/gpu.json`).length
   expect(chmods()).toBe(1)
+  // Refreshed by its moved version, and not chmodded again: a rewrite keeps the mode.
+  const before = w.mtimes.get(`${LOCKS}/gpu.json`)
   await clock.advance(30_000)
-  expect(chmods()).toBe(2)
+  await clock.advance(30_000)
+  expect(chmods()).toBe(1)
+  expect(w.writes.filter(p => p === `${LOCKS}/gpu.json`).length).toBeGreaterThan(1)
+  await $.tool.call({ tool: 'mcp__roster__release', resource: 'gpu' })
+  expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(false)
+  void before
+})
+
+test('a release right after the claim, while its chmod moves the version, leaves no claim behind', async ($, on) => {
+  if (WIN) return
+  mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles())
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  w.slowChmod = []
+  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
+  await $.tool.call({ tool: 'mcp__roster__release', resource: 'gpu' })
+  for (const go of w.slowChmod) go()
+  expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(false)
+})
+
+test('a refresh while the claim\'s chmod moves the version keeps the claim and its refreshes', async ($, on) => {
+  if (WIN) return
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles())
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  w.slowChmod = []
+  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu', expect: '1h' })
+  const writes = () => w.landed.filter(p => p === `${LOCKS}/gpu.json`).length
+  const first = writes()
+  await clock.advance(30_000)
+  await clock.advance(30_000)
+  expect(writes()).toBeGreaterThan(first)
+  for (const go of w.slowChmod) go()
+  await $.tool.call({ tool: 'mcp__roster__release', resource: 'gpu' })
+  expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(false)
 })
 
 test('a resumed session, a new process, does not take back its old gpu hold', async ($, on) => {

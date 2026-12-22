@@ -384,7 +384,8 @@ async function takeOver($: $, s: State, path: string, isStale: (owner: Lock | nu
 /**
  * Makes a claim readable by every user: Claude Code writes files 0600 whatever the umask, and another
  * user's roster reads an unreadable claim as stale, so it could take a live one over; status services
- * read it too. It holds a session's name, ids and a time. The chmod moves the file's version: kept.
+ * read it too. It holds a session's name, ids and a time. Once is enough: a rewrite keeps the mode. The chmod
+ * moves the file's version, kept here; a release that misses it finds the claim still names this session.
  */
 async function shareClaim($: $, s: State, resource: string): Promise<void> {
   if (s.isWin) return
@@ -402,9 +403,11 @@ async function refreshClaims($: $, s: State): Promise<void> {
     if (parseLock(text ?? '')?.sessionId !== s.sessionId || !text) continue
     if (version < 0) continue  // no versions: a plain write could bring back a claim just released
     const r = await $.fs.write(path, text, { ifVersion: version }).catch(() => null)
+    // A miss (the claim's chmod moved its version): the tick's reconcile takes the version it finds on disk.
     if (!r?.isSet) continue
     // Released while this ran: the release's remove missed the new version, so remove it here.
-    if (s.locks.has(resource)) { s.locks.set(resource, r.version); await shareClaim($, s, resource) }
+    // A rewrite keeps the claim's mode: no chmod here.
+    if (s.locks.has(resource)) s.locks.set(resource, r.version)
     else await $.fs.remove(path, { ifVersion: r.version }).catch(() => {})
   }
 }
@@ -424,10 +427,14 @@ async function releaseLock($: $, s: State, resource: string): Promise<void> {
   const version = s.locks.get(resource)
   if (version === undefined) return
   s.locks.delete(resource)
+  const path = lockPath(s, resource)
   try {
-    if (version < 0) await $.fs.remove(lockPath(s, resource))
-    else await $.fs.remove(lockPath(s, resource), { ifVersion: version })
+    if (version < 0) { await $.fs.remove(path); return }
+    if ((await $.fs.remove(path, { ifVersion: version })).isDeleted) return
   } catch { /* gone already, or taken over */ }
+  // Its version moved under us (the claim's chmod): still ours by name, so it goes too. A taker's claim names the taker.
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat && parseLock(await readText($, path))?.sessionId === s.sessionId) await removeClaim($, path, stat.version)
 }
 
 /** After a /clear: each claim is rewritten under the new session id, while it is still ours. */
@@ -437,7 +444,7 @@ async function moveLocks($: $, s: State): Promise<void> {
     try {
       if (version < 0) { await $.fs.write(lockPath(s, resource), lockBody(s, now)); continue }
       const r = await $.fs.write(lockPath(s, resource), lockBody(s, now), { ifVersion: version })
-      if (r.isSet) { s.locks.set(resource, r.version); await shareClaim($, s, resource) }
+      if (r.isSet) s.locks.set(resource, r.version)
       else s.locks.delete(resource)
     } catch { s.locks.delete(resource) }
   }
