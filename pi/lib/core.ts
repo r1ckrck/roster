@@ -597,18 +597,22 @@ export function drainNotices(queue: string[]): string | null {
   return shown.join('\n')
 }
 
-export function holdWarning(resource: string, holders: readonly Peer[], now: number, mode: 'pause' | 'warn'): string {
+export function holdWarning(resource: string, holders: readonly Peer[], now: number, mode: 'pause' | 'warn', what: 'command' | 'hold' = 'command'): string {
   const who = holders
     .map(p => {
       const h = p.card?.holds.find(x => x.resource === resource)
       return `${p.name}${h ? ` for ${since(h.since, now)}${h.command ? ` (${h.command})` : h.note ? ` (${h.note})` : ''}` : ''}`
     })
     .join(', ')
-  const head = `roster: ${resource} is held by ${who}.`
-  return mode === 'pause'
-    ? `${head} Nothing ran. Wait for it (you get a note when it is free), ask the holder, or run the same command again to go ahead anyway.`
-    : `${head} This ran alongside it.`
+  if (mode === 'warn') return `roster: ${resource} is held by ${who}. This ran alongside it.`
+  const names = holders.map(p => p.name).join(', ')
+  const one = holders.length === 1
+  const stopped = what === 'hold' ? `You do not hold it; you can take it once ${resource} is free` : `This command has not run, and runs only once ${resource} is free`
+  return `roster: wait: ${resource} is held by ${who}. ${stopped}. roster tells you when it is free, and wakes you if your turn is over: ${what === 'hold' ? 'hold it' : 'run it'} then. Or ask ${names} (SendMessage) to release it when done. If ${one ? 'it does' : 'they do'} not answer and the hold looks stuck, the person can run \`/roster free ${resource}\`.`
 }
+
+/** What wakes a session whose command a project hold stopped, once the resource is free. */
+export const projectFreeText = (resource: string) => `roster: ${resource} is free now: run the command, or take the hold, that it stopped, if you still need it.`
 
 
 /** "90s", "20m", "3h", "1h30m", or a number of minutes; null when unreadable or not above zero. */

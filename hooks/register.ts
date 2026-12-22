@@ -3,7 +3,7 @@ import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
   WAIT_MAX_MIN, FIRST_CLAIM_MS, LOOK_MAX_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
-  lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard,
+  lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard, projectFreeText,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
   parseRun, pathKey, queueBlock, relPath, renderBoard, renderMachineBoard, renderMachineNote, renderStartNote, sharedNote,
   shorten, snapshot, wakeText,
@@ -19,7 +19,8 @@ import type {
 type $ = EngineInterface
 
 const TICK_MS = 30_000
-const PAUSE_REPEAT_MS = 10 * 60_000
+/** A session stopped by a project hold is woken when it frees, within this long; later it only gets the note. */
+const PAUSE_WAKE_MS = 60 * 60_000
 const WAIT_POLL_MS = 5_000
 
 type State = {
@@ -549,7 +550,7 @@ async function refreshMachine(
   }
   if (lapsed.length) {
     s.waiting = s.waiting.filter(w => !lapsed.includes(w.resource))
-    for (const r of lapsed) s.personal.push(`roster: you let your turn for ${r} pass and left the line; run your command again to rejoin it.`)
+    for (const r of lapsed) s.personal.push(`roster: you let your turn for ${r} pass and left the line. If you still need it, run your command again: it does not run while ${r} is held, and puts you back in line.`)
     await persist($, s)
     for (const resource of lapsed) await wakeWaiters($, s, resource, s.name, 'passed')
   }
@@ -702,7 +703,8 @@ function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: stri
   return lines.length ? { ...r, context: [...(r.context ?? []), lines.join('\n')] } : r
 }
 
-const holdersOf = (s: State, resource: string) => s.peers.filter(p => p.card?.holds.some(h => h.resource === resource))
+/** Peers holding a project resource, less holds the person freed with `/roster free`. */
+const holdersOf = (s: State, resource: string) => s.peers.filter(p => p.card?.holds.some(h => h.resource === resource && !isFreed(h, s.freed)))
 
 async function lastMachineRuns($: $, s: State): Promise<MachineRun[]> {
   const out: MachineRun[] = []
@@ -826,7 +828,7 @@ async function answerWait($: $, s: State, input: Record<string, unknown>, signal
   }
 }
 
-async function answerTool($: $, s: State, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+async function answerTool($: $, s: State, tool: string, input: Record<string, unknown>, signal: AbortSignal, mode: 'pause' | 'warn'): Promise<string> {
   if (tool === TOOL_NAMES.board) return board($, s)
   if (tool === TOOL_NAMES.wait) return answerWait($, s, input, signal)
   if (s.hall && tool === 'mcp__roster__send') {
@@ -866,6 +868,12 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
     if (s.holds.some(h => h.resource === resource)) return `roster: you already hold ${resource}.`
     await refresh($, s, false)
     const holders = holdersOf(s, resource)
+    // Held by a peer: no second holder, as for a command; woken when it frees.
+    if (holders.length && mode === 'pause') {
+      const now = await $.clock.now()
+      s.paused.set(resource, now)
+      return holdWarning(resource, holders, now, 'pause', 'hold')
+    }
     await takeHold($, s, resource, 'manual', typeof input.note === 'string' ? input.note : undefined)
     await persist($, s)
     const also = holders.length ? ` Also held by ${holders.map(p => p.name).join(', ')}.` : ''
@@ -893,12 +901,30 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
   return `roster: no tool named ${tool}.`
 }
 
-/** `/roster free <resource>`: the person clears every current hold on a machine resource. */
-async function freeMachineResource($: $, s: State, resource: string): Promise<string> {
-  resource = resource.toLowerCase()
-  if (!isMachineResource(s.config, resource)) {
-    return `roster: ${resource || '(none)'} is not a machine resource. Machine resources: ${Object.keys(s.config.machine).join(', ')}.`
+/** `/roster free <project resource>`: holds taken before now no longer count, and their holders drop them at their next tick. */
+async function freeProjectResource($: $, s: State, resource: string): Promise<string> {
+  await refresh($, s, false)
+  const holders = holdersOf(s, resource).map(p => p.name)
+  const mine = s.holds.some(h => h.resource === resource)
+  if (!holders.length && !mine) return `roster: nobody here holds ${resource}.`
+  const now = await $.clock.now()
+  try {
+    await $.fs.write(s.freedPath, JSON.stringify({ ...s.freed, [resource]: iso(now) }, null, 2) + '\n')
+  } catch (err) {
+    return `roster: could not record the free (${String(err)}); nothing changed.`
   }
+  s.freed = { ...s.freed, [resource]: iso(now) }
+  if (mine) await releaseHold($, s, resource, null, false)
+  await persist($, s)
+  await refresh($, s, true)
+  return `roster: freed ${resource} from ${[...holders, ...(mine ? [`${s.name} (this session)`] : [])].join(', ')}. They are told on their next step; a session it stopped is woken.`
+}
+
+/** `/roster free <resource>`: the person clears every current hold on a resource, of this project or the machine. */
+async function freeResource($: $, s: State, resource: string): Promise<string> {
+  resource = resource.toLowerCase()
+  if (!resource) return 'roster: name the resource to free, such as /roster free build.'
+  if (!isMachineResource(s.config, resource)) return freeProjectResource($, s, resource)
   await refresh($, s, false)
   const holders = machineHolders(s.mpeers, resource, s.freed).map(h => h.name)
   if (s.mholds.some(h => h.resource === resource)) holders.push(`${s.name} (this session)`)
@@ -1183,6 +1209,18 @@ async function tick($: $, s: State): Promise<void> {
       s.nudged.add(key)
       if (!(await wakeSelf($, s, overdueNudge(h, now)))) s.personal.push(overdueNudge(h, now))
     }
+    // A project resource that stopped one of this session's commands is free: wake it, or its next step hears it.
+    for (const [r, at] of [...s.paused]) {
+      if (holdersOf(s, r).length) continue
+      s.paused.delete(r)
+      if (now - at > PAUSE_WAKE_MS || !(await wakeSelf($, s, projectFreeText(r)))) s.personal.push(projectFreeText(r))
+    }
+    // A project hold of this session's that the person freed (`/roster free`).
+    for (const h of [...s.holds]) {
+      if (!isFreed(h, s.freed)) continue
+      await releaseHold($, s, h.resource, null, false)
+      s.personal.push(`roster: the person freed ${h.resource} from you (/roster free); hold it again if you still need it.`)
+    }
     await persist($, s)
     await hallTick($, s)
   } finally {
@@ -1219,7 +1257,7 @@ export const register: Register = (on, options) => {
       const s = await start($, e.cwd, e.isInteractive !== false, hall)
       S = s
       if (s.hall) void checkApi($, s.hall).then(() => hallTick($, s)).catch(() => {})
-      await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free gpu" frees a machine resource.' })
+      await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free <resource>" frees a stuck hold.' })
       s.tick = $.clock.every(TICK_MS, () => { void tick($, s).catch(() => {}) })
       await checkIgnored($, s)
     } catch (err) {
@@ -1274,7 +1312,7 @@ export const register: Register = (on, options) => {
     if (!s) return { text: 'roster is off in this session: it could not start (the debug log says why).' }
     const [verb, resource] = e.args.trim().split(/\s+/)
     try {
-      if (verb === 'free') return { text: await freeMachineResource($, s, resource ?? '') }
+      if (verb === 'free') return { text: await freeResource($, s, resource ?? '') }
       return { text: await board($, s) }
     } catch (err) {
       return { text: `roster: that failed (${String(err)}).` }
@@ -1289,7 +1327,7 @@ export const register: Register = (on, options) => {
     }
 
     if (e.tool.startsWith('mcp__roster__')) {
-      return { result: await answerTool($, s, e.tool, e as unknown as Record<string, unknown>, next.signal) }
+      return { result: await answerTool($, s, e.tool, e as unknown as Record<string, unknown>, next.signal, mode) }
     }
 
     if (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit') {
@@ -1358,8 +1396,8 @@ export const register: Register = (on, options) => {
       for (const resource of resources) {
         const holders = holdersOf(s, resource)
         if (!holders.length) continue
-        const pausedAt = s.paused.get(resource)
-        if (mode === 'pause' && !(pausedAt !== undefined && now - pausedAt < PAUSE_REPEAT_MS)) {
+        // Held by a peer: it never runs, however often it is tried. The session is woken when it frees.
+        if (mode === 'pause') {
           s.paused.set(resource, now)
           for (const r of claimed) await releaseLock($, s, r)
           const queued = drainAll(s)

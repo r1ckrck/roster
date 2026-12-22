@@ -229,7 +229,8 @@ describe('notices', () => {
   })
   test('a hold warning names the holder and says what happens next', () => {
     const holder = peer(card({ name: 'art', holds: [{ resource: 'build', since: ago(120_000), how: 'command', command: 'make', files: [], filesTotal: 0 }] }))
-    expect(holdWarning('build', [holder], NOW, 'pause')).toBe('roster: build is held by art for 2m (make). Nothing ran. Wait for it (you get a note when it is free), ask the holder, or run the same command again to go ahead anyway.')
+    // No going ahead: it waits for roster's note or the holder; a stuck hold is the person's to free.
+    expect(holdWarning('build', [holder], NOW, 'pause')).toBe('roster: wait: build is held by art for 2m (make). This command has not run, and runs only once build is free. roster tells you when it is free, and wakes you if your turn is over: run it then. Or ask art (SendMessage) to release it when done. If it does not answer and the hold looks stuck, the person can run `/roster free build`.')
     expect(holdWarning('build', [holder], NOW, 'warn')).toBe('roster: build is held by art for 2m (make). This ran alongside it.')
   })
 })

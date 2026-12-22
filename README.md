@@ -2,7 +2,7 @@
 
 A Claude Code mod for several agents working in one folder, and for agents across folders sharing one machine's GPU. Each agent can see who else is there, what they have changed and not yet committed, and which shared resources (a build, a deploy, a dev server) they hold, so it can look things up instead of asking. Talking stays with Claude Code's own peer messaging (`/peers`, SendMessage).
 
-No file is ever locked. Inside a project, nothing is blocked except one optional pause; across the machine, a one-at-a-time resource such as the GPU runs one holder at a time.
+No file is ever locked. Inside a project, a command that needs a shared resource a peer holds waits until it is free (or, by setting, runs with a note); across the machine, a one-at-a-time resource such as the GPU runs one holder at a time.
 
 ## Install
 
@@ -25,9 +25,9 @@ Needs Claude Code 2.1.339 or later (the mod API is early access). Peer messaging
 | A session opens | Writes its card in `<project>/.claude/live/<session-id>.json` and gives the agent a short note: its name, where the cards are, one line per agent already there. |
 | The agent edits a file | Adds it to the card's changed files. Committed files drop off, whoever commits them. |
 | The agent edits a file a peer has also changed | Adds one line after the edit, once per file and peer. Both can keep editing. |
-| A command needs a resource a peer holds | Pauses it once with the holder's name and how long they have had it. Running the same command again goes ahead (see Settings). |
+| A command or hold needs a resource a peer holds | Stops it, with the holder's name and how long they have had it; it runs only once the resource is free, however often it is tried. The agent waits for roster's note, which wakes it if its turn is over, or asks the holder. A stuck hold is the person's to clear with `/roster free <resource>` (see Settings). |
 | A command holds a resource | Marks the hold on the card while it runs, then records the run in `runs/<resource>.json`: who, when, whether it worked, which changed files went in. |
-| A peer joins, leaves, takes or frees a hold | One line on the agent's next tool call or prompt. Nothing else interrupts, apart from a message to the first agent in line for a machine resource that has come free. |
+| A peer joins, leaves, takes or frees a hold | One line on the agent's next tool call or prompt. Nothing else interrupts, apart from waking an agent whose command a hold stopped, once it is free: the first in line for a machine resource, or any agent stopped by a project hold. |
 | The session closes | Deletes its card and frees its holds. A crashed session's card is removed by the next session that looks. |
 
 "The project" is the git repository (its main working tree), or the folder itself outside git. Sessions in the project without roster still show, just without a card.
@@ -66,7 +66,7 @@ Some resources belong to the whole machine, not one folder: two agents in differ
 
 | Resource | Rule |
 |---|---|
-| `gpu` | One holder at a time. A command or hold that needs it while someone else has it does not run, and there is no going ahead anyway. |
+| `gpu` | One holder at a time. A command or hold that needs it while someone else has it does not run until it is free. |
 | `ram`, `cpu` | Shared. Holding one only shows others who is using it; nothing waits. |
 
 These three exist with no setup. Patterns say which commands take them, in `machine` in `~/.claude/roster.json`:
@@ -110,7 +110,7 @@ The start note is all an agent needs; these tools are listed in it and load thro
 | `mcp__roster__update` | Sets ready or work in progress, and up to ten short notes for peers. |
 | `mcp__roster__wait` | Waits until a one-at-a-time machine resource such as `gpu` is free and the agent is first in line. |
 
-`/roster` shows the same board to you; `/roster free <resource>` frees a machine resource.
+`/roster` shows the same board to you; `/roster free <resource>` frees a resource of this project or the machine from whoever holds it: holds taken before it no longer count, and their holders are told.
 
 ## Settings
 
@@ -118,7 +118,7 @@ One, in `/config` under roster:
 
 | Setting | Values |
 |---|---|
-| When a command needs a resource a peer holds | `pause` (default): stop it once with a note; running it again goes ahead. `warn`: run it and add the note after. |
+| When a command needs a resource a peer holds | `pause` (default): it does not run until the resource is free; the agent is told, and woken, when it is. `warn`: run it and add the note after. |
 
 ## Limits
 

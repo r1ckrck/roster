@@ -310,7 +310,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			if (holder) {
 				for (const r of taken) release(st, r);
 				for (const [r, calls] of [...st.claims]) if (calls.delete(event.toolCallId) && !calls.size) release(st, r);
-				return { block: true, reason: `roster: wait: ${resource} is held by ${holder}. It is one at a time, so this command has not run. Do other work, and run it again in a few minutes.` };
+				return { block: true, reason: `roster: wait: ${resource} is held by ${holder}. It is one at a time, so this command has not run, and runs only once ${resource} is free. Do other work and try it later, or ask the holder. If the hold looks stuck, tell your person: they can free it with /roster free ${resource} in Claude Code.` };
 			}
 			st.claims.set(resource, new Set([event.toolCallId]));
 			taken.push(resource);
