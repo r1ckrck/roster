@@ -239,6 +239,44 @@ test('/roster free lets a stuck project hold go: the command then runs, and the 
   expect(ran).toBe(1)
 })
 
+test('only the person frees a hold: /roster free from a peer or plugin prompt is refused', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({ [`${LIVE}/art-1.json`]: peerCard({ holds: [buildHold] }) }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  for (const kind of ['peer', 'plugin']) {
+    const r = await $.command.run({ command: 'roster', args: 'free build', origin: { kind } } as never)
+    expect(JSON.stringify(r)).toContain('only the person can free a hold')
+  }
+  expect(w.files.has(`${LIVE}/freed.txt`)).toBe(false)
+})
+
+test('a project resource keeps its case when freed, and its free stays in this project', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({ [`${LIVE}/art-1.json`]: peerCard({ holds: [{ ...buildHold, resource: 'webBuild' }] }) }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const r = await $.command.run({ command: 'roster', args: 'free webBuild', origin: { kind: 'composer' } } as never)
+  expect(JSON.stringify(r)).toContain('freed webBuild from art')
+  expect(Object.keys(JSON.parse(w.files.get(`${LIVE}/freed.txt`) ?? '{}'))).toEqual(['webBuild'])
+  expect(w.files.has(`${HOME}/.claude/roster/freed.json`)).toBe(false)
+})
+
+test('a command that ran once its resource was free is not woken for it afterwards', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({
+    [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle'),
+    [`${LIVE}/art-1.json`]: peerCard({ holds: [buildHold] }),
+    [`${ROOT}/.claude/roster.json`]: JSON.stringify({ holds: { build: ['npm run build'] } }),
+  }))
+  on('tool.call', () => ({ result: { stdout: 'ok', stderr: '', interrupted: false } }))
+  const sent = captureSends(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'npm run build' })
+  w.files.set(`${LIVE}/art-1.json`, peerCard({ holds: [], updatedAt: new Date(T0 + 5_000).toISOString() }))
+  await $.tool.call({ tool: 'Bash', command: 'npm run build' })
+  await clock.advance(30_000)
+  expect(sent.map(m => m.text).join('\n')).not.toContain('is free now')
+})
+
 test('the hold tool takes no project resource a peer holds', async ($, on) => {
   mock.clock(on, { now: T0 })
   const w = world(on, baseFiles({ [`${LIVE}/art-1.json`]: peerCard({ holds: [buildHold] }) }))
@@ -255,8 +293,8 @@ test('a project hold the person freed is dropped by its holder, which is told', 
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   await $.tool.call({ tool: 'mcp__roster__hold', resource: 'deploy', note: 'by hand' })
   expect(own(w).holds.map((h: { resource: string }) => h.resource)).toEqual(['deploy'])
-  // Another session of the same Claude folder ran /roster free deploy.
-  w.files.set(`${HOME}/.claude/roster/freed.json`, JSON.stringify({ deploy: new Date(T0 + 10_000).toISOString() }))
+  // Another session in this project, of any Claude folder, ran /roster free deploy.
+  w.files.set(`${LIVE}/freed.txt`, JSON.stringify({ deploy: new Date(T0 + 10_000).toISOString() }))
   await clock.advance(30_000)
   expect(own(w).holds).toEqual([])
   const r = await $.tool.call({ tool: 'Bash', command: 'ls' })

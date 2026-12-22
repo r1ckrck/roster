@@ -56,6 +56,8 @@ type State = {
   personal: string[]
   warnedShared: Set<string>
   paused: Map<string, number>
+  /** `/roster free` of this project's resources, from `<liveDir>/freed.txt`: shared by every Claude folder working here. */
+  projectFreed: Record<string, string>
   tick: { cancel: () => void } | null
   // This machine, every folder: `<Claude folder>/roster/`.
   machineDir: string
@@ -282,6 +284,8 @@ function persist($: $, s: State): Promise<void> {
 
 
 const lockPath = (s: State, resource: string) => `${s.lockDir}/${resource}.json`
+/** Not .json: the card folder's .json files are cards. */
+const projectFreedPath = (s: State) => `${s.liveDir}/freed.txt`
 const lockBody = (s: State, now: number) => JSON.stringify({
   sessionId: s.sessionId, name: s.name, since: iso(now), ...(Number(s.pid) > 0 ? { pid: Number(s.pid) } : {}), host: s.host, user: s.user,
 })
@@ -441,6 +445,7 @@ async function refresh($: $, s: State, notify: boolean, fromTick = false): Promi
   }
   const byId = new Map((registry ?? []).map(r => [r.sessionId, r]))
 
+  s.projectFreed = parseFreed(await readText($, projectFreedPath(s)))
   const peers = new Map<string, Peer>()
   let entries: Awaited<ReturnType<$['fs']['list']>> = []
   try { entries = await $.fs.list(s.liveDir) } catch { entries = [] }
@@ -704,7 +709,7 @@ function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: stri
 }
 
 /** Peers holding a project resource, less holds the person freed with `/roster free`. */
-const holdersOf = (s: State, resource: string) => s.peers.filter(p => p.card?.holds.some(h => h.resource === resource && !isFreed(h, s.freed)))
+const holdersOf = (s: State, resource: string) => s.peers.filter(p => p.card?.holds.some(h => h.resource === resource && !isFreed(h, s.projectFreed)))
 
 async function lastMachineRuns($: $, s: State): Promise<MachineRun[]> {
   const out: MachineRun[] = []
@@ -874,6 +879,7 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
       s.paused.set(resource, now)
       return holdWarning(resource, holders, now, 'pause', 'hold')
     }
+    s.paused.delete(resource)
     await takeHold($, s, resource, 'manual', typeof input.note === 'string' ? input.note : undefined)
     await persist($, s)
     const also = holders.length ? ` Also held by ${holders.map(p => p.name).join(', ')}.` : ''
@@ -908,12 +914,13 @@ async function freeProjectResource($: $, s: State, resource: string): Promise<st
   const mine = s.holds.some(h => h.resource === resource)
   if (!holders.length && !mine) return `roster: nobody here holds ${resource}.`
   const now = await $.clock.now()
+  const freed = { ...s.projectFreed, [resource]: iso(now) }
   try {
-    await $.fs.write(s.freedPath, JSON.stringify({ ...s.freed, [resource]: iso(now) }, null, 2) + '\n')
+    await $.fs.write(projectFreedPath(s), JSON.stringify(freed, null, 2) + '\n')
   } catch (err) {
     return `roster: could not record the free (${String(err)}); nothing changed.`
   }
-  s.freed = { ...s.freed, [resource]: iso(now) }
+  s.projectFreed = freed
   if (mine) await releaseHold($, s, resource, null, false)
   await persist($, s)
   await refresh($, s, true)
@@ -921,10 +928,11 @@ async function freeProjectResource($: $, s: State, resource: string): Promise<st
 }
 
 /** `/roster free <resource>`: the person clears every current hold on a resource, of this project or the machine. */
-async function freeResource($: $, s: State, resource: string): Promise<string> {
-  resource = resource.toLowerCase()
-  if (!resource) return 'roster: name the resource to free, such as /roster free build.'
-  if (!isMachineResource(s.config, resource)) return freeProjectResource($, s, resource)
+async function freeResource($: $, s: State, name: string): Promise<string> {
+  if (!name) return 'roster: name the resource to free, such as /roster free build.'
+  // Machine resources go by lower case; a project resource keeps its name as written.
+  const resource = name.toLowerCase()
+  if (!isMachineResource(s.config, resource)) return freeProjectResource($, s, name)
   await refresh($, s, false)
   const holders = machineHolders(s.mpeers, resource, s.freed).map(h => h.name)
   if (s.mholds.some(h => h.resource === resource)) holders.push(`${s.name} (this session)`)
@@ -1096,7 +1104,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
     sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, isRemoteSpawn: false, startedAt: await $.clock.now(),
     humanAt: null, ready: null, notes: [], edited: [], changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
-    warnedShared: new Set(), paused: new Map(), tick: null,
+    warnedShared: new Set(), paused: new Map(), projectFreed: {}, tick: null,
     machineDir: `${configDir}/roster/machine`, machineRunsDir: `${configDir}/roster/runs`, lockDir: `${configDir}/roster/locks`,
     freedPath: `${configDir}/roster/freed.json`,
     mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
@@ -1217,7 +1225,7 @@ async function tick($: $, s: State): Promise<void> {
     }
     // A project hold of this session's that the person freed (`/roster free`).
     for (const h of [...s.holds]) {
-      if (!isFreed(h, s.freed)) continue
+      if (!isFreed(h, s.projectFreed)) continue
       await releaseHold($, s, h.resource, null, false)
       s.personal.push(`roster: the person freed ${h.resource} from you (/roster free); hold it again if you still need it.`)
     }
@@ -1312,7 +1320,11 @@ export const register: Register = (on, options) => {
     if (!s) return { text: 'roster is off in this session: it could not start (the debug log says why).' }
     const [verb, resource] = e.args.trim().split(/\s+/)
     try {
-      if (verb === 'free') return { text: await freeResource($, s, resource ?? '') }
+      // Only the person frees a hold: an agent stopped by one must not free it through a peer or plugin prompt.
+      if (verb === 'free') {
+        if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return { text: 'roster: only the person can free a hold, by typing /roster free.' }
+        return { text: await freeResource($, s, resource ?? '') }
+      }
       return { text: await board($, s) }
     } catch (err) {
       return { text: `roster: that failed (${String(err)}).` }
@@ -1396,15 +1408,17 @@ export const register: Register = (on, options) => {
       for (const resource of resources) {
         const holders = holdersOf(s, resource)
         if (!holders.length) continue
-        // Held by a peer: it never runs, however often it is tried. The session is woken when it frees.
+        // Held by a peer: it never runs, however often it is tried. The session is woken as each frees.
         if (mode === 'pause') {
-          s.paused.set(resource, now)
+          for (const r of resources) if (holdersOf(s, r).length) s.paused.set(r, now)
           for (const r of claimed) await releaseLock($, s, r)
           const queued = drainAll(s)
           return { deny: [holdWarning(resource, holders, now, 'pause'), ...(queued ? [queued] : [])].join('\n') }
         }
         warnings.push(holdWarning(resource, holders, now, 'warn'))
       }
+      // It runs: nothing left to wake it for.
+      for (const r of resources) s.paused.delete(r)
 
       let isBackground = e.run_in_background === true
       if (isBackground) {

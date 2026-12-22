@@ -25,7 +25,7 @@ Needs Claude Code 2.1.339 or later (the mod API is early access). Peer messaging
 | A session opens | Writes its card in `<project>/.claude/live/<session-id>.json` and gives the agent a short note: its name, where the cards are, one line per agent already there. |
 | The agent edits a file | Adds it to the card's changed files. Committed files drop off, whoever commits them. |
 | The agent edits a file a peer has also changed | Adds one line after the edit, once per file and peer. Both can keep editing. |
-| A command or hold needs a resource a peer holds | Stops it, with the holder's name and how long they have had it; it runs only once the resource is free, however often it is tried. The agent waits for roster's note, which wakes it if its turn is over, or asks the holder. A stuck hold is the person's to clear with `/roster free <resource>` (see Settings). |
+| A command or hold needs a resource a peer holds | Stops it, with the holder's name and how long they have had it; it runs only once the resource is free, however often it is tried. The agent waits for roster's note, which wakes it if its turn is over (within an hour of its last try; later the note waits for its next step), or asks the holder. A stuck hold is the person's to clear with `/roster free <resource>` (see Settings). |
 | A command holds a resource | Marks the hold on the card while it runs, then records the run in `runs/<resource>.json`: who, when, whether it worked, which changed files went in. |
 | A peer joins, leaves, takes or frees a hold | One line on the agent's next tool call or prompt. Nothing else interrupts, apart from waking an agent whose command a hold stopped, once it is free: the first in line for a machine resource, or any agent stopped by a project hold. |
 | The session closes | Deletes its card and frees its holds. A crashed session's card is removed by the next session that looks. |
@@ -97,7 +97,7 @@ These three exist with no setup. Patterns say which commands take them, in `mach
 
 Nothing about the machine reaches an agent while nothing is held: the start note gains machine lines only while a one-at-a-time resource is held or awaited, other sessions are not told of holds taken and freed, and only the first in line is messaged. Several commands of one session on the GPU at once (parallel subagents) share its hold, which ends with the last of them. A resumed session does not take back the holds of the process that ran before it.
 
-Files: `~/.claude/roster/machine/<session-id>.json` (a session's machine holds and places in line, present only while it has some), `<claim folder>/<resource>.json` (the claim on a one-at-a-time resource), `~/.claude/roster/runs/<resource>.json` (the last 20 runs, for estimates and the board), `~/.claude/roster/freed.json` (`/roster free`).
+Files: `~/.claude/roster/machine/<session-id>.json` (a session's machine holds and places in line, present only while it has some), `<claim folder>/<resource>.json` (the claim on a one-at-a-time resource), `~/.claude/roster/runs/<resource>.json` (the last 20 runs, for estimates and the board), `~/.claude/roster/freed.json` (`/roster free` of a machine resource; a project's own are in `<project>/.claude/live/freed.txt`, shared by everyone working there).
 
 ## For agents
 
@@ -110,7 +110,7 @@ The start note is all an agent needs; these tools are listed in it and load thro
 | `mcp__roster__update` | Sets ready or work in progress, and up to ten short notes for peers. |
 | `mcp__roster__wait` | Waits until a one-at-a-time machine resource such as `gpu` is free and the agent is first in line. |
 
-`/roster` shows the same board to you; `/roster free <resource>` frees a resource of this project or the machine from whoever holds it: holds taken before it no longer count, and their holders are told.
+`/roster` shows the same board to you; `/roster free <resource>` frees a resource of this project or the machine from whoever holds it: holds taken before it no longer count, and their holders are told. Only a person can run it: from a peer's or a plugin's prompt it is refused.
 
 ## Settings
 
