@@ -323,7 +323,7 @@ async function claimLock($: $, s: State, resource: string): Promise<Lock | null>
     const now = await $.clock.now()
     const made = await $.fs.write(path, lockBody(s, now), { ifVersion: 0 })
     if (!made) { s.locks.set(resource, -1); return null } // an engine without conditional writes
-    if (made.isSet) { s.locks.set(resource, made.version); return null }
+    if (made.isSet) { s.locks.set(resource, made.version); void shareClaim($, s, resource).catch(() => {}); return null }
     const stat = await $.fs.stat(path).catch(() => null)
     if (!stat) continue
     const owner = parseLock(await readText($, path))
@@ -381,6 +381,19 @@ async function takeOver($: $, s: State, path: string, isStale: (owner: Lock | nu
   }
 }
 
+/**
+ * Makes a claim readable by every user: Claude Code writes files 0600 whatever the umask, and another
+ * user's roster reads an unreadable claim as stale, so it could take a live one over; status services
+ * read it too. It holds a session's name, ids and a time. The chmod moves the file's version: kept.
+ */
+async function shareClaim($: $, s: State, resource: string): Promise<void> {
+  if (s.isWin) return
+  const path = lockPath(s, resource)
+  await $.process.run(['chmod', '644', path], { timeoutMs: 3_000 }).catch(() => null)
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat?.version !== undefined && s.locks.has(resource)) s.locks.set(resource, stat.version)
+}
+
 /** Rewrites this session's claims as they stand, so other users and harnesses see them live. */
 async function refreshClaims($: $, s: State): Promise<void> {
   for (const [resource, version] of [...s.locks]) {
@@ -391,7 +404,7 @@ async function refreshClaims($: $, s: State): Promise<void> {
     const r = await $.fs.write(path, text, { ifVersion: version }).catch(() => null)
     if (!r?.isSet) continue
     // Released while this ran: the release's remove missed the new version, so remove it here.
-    if (s.locks.has(resource)) s.locks.set(resource, r.version)
+    if (s.locks.has(resource)) { s.locks.set(resource, r.version); await shareClaim($, s, resource) }
     else await $.fs.remove(path, { ifVersion: r.version }).catch(() => {})
   }
 }
@@ -424,7 +437,7 @@ async function moveLocks($: $, s: State): Promise<void> {
     try {
       if (version < 0) { await $.fs.write(lockPath(s, resource), lockBody(s, now)); continue }
       const r = await $.fs.write(lockPath(s, resource), lockBody(s, now), { ifVersion: version })
-      if (r.isSet) s.locks.set(resource, r.version)
+      if (r.isSet) { s.locks.set(resource, r.version); await shareClaim($, s, resource) }
       else s.locks.delete(resource)
     } catch { s.locks.delete(resource) }
   }

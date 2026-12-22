@@ -887,6 +887,20 @@ test('two of one session\'s gpu commands at once: the hold lasts until the secon
   expect(w.files.has(`${LOCKS}/gpu.json`)).toBe(false)
 })
 
+test('a claim is made readable by every user, at once and on each refresh', async ($, on) => {
+  // Windows: no modes to set.
+  if (WIN) return
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles())
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu', expect: '1h' })
+  await clock.advance(0)
+  const chmods = () => w.ran.filter(a => a[0] === 'chmod' && a[1] === '644' && norm(a[2] ?? '') === `${LOCKS}/gpu.json`).length
+  expect(chmods()).toBe(1)
+  await clock.advance(30_000)
+  expect(chmods()).toBe(2)
+})
+
 test('a resumed session, a new process, does not take back its old gpu hold', async ($, on) => {
   mock.clock(on, { now: T0 })
   const old = { resource: 'gpu', since: new Date(T0 - 600_000).toISOString(), how: 'started', command: 'python main.py --port 8199', files: [], filesTotal: 0 }

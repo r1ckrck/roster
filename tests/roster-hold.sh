@@ -35,6 +35,11 @@ sleep 60 & SP=$!
 check "--as names the holder exactly" 'grep -q "\"name\":\"training: lora-v2\"" "$D/gpu.json"'
 kill $SP; sleep 3
 
+(umask 077; "$RH" --dir "$D" gpu -- sh -c 'sleep 1' --token secret) & sleep 0.5
+check "a claim is readable by every user whatever the umask" '[ "$(ls -l "$D/gpu.json" | cut -c1-10)" = "-rw-r--r--" ]'
+check "its default name is the program's, without its arguments" 'grep -q "\"name\":\"roster-hold sh\"" "$D/gpu.json" && ! grep -q secret "$D/gpu.json"'
+wait; sleep 3
+
 # pid 1 stands for another user's live process; Git Bash has no MSYS process 1.
 if [ "$(uname -o 2>/dev/null)" != Msys ]; then
   printf '{"sessionId":"process:%s:1","name":"daemon","since":"2026-12-18T10:00:00.000Z","pid":1,"host":"%s","user":"nobody-else"}' "$host" "$host" > "$D/gpu.json"

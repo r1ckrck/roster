@@ -1,7 +1,7 @@
 // roster-pi: roster for Pi agents. hall (directory and messages) and one-at-a-time machine claims (gpu),
 // sharing roster's logic through the copies in lib/, which a test keeps identical to roster's hooks/.
 // Plain Node: no Pi import at run time, so the tests run outside Pi; index.ts hands in what Pi provides.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { LOOK_MAX_MS, TWO_LOOK_MS, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
@@ -105,6 +105,8 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
 				const fd = openSync(path, "wx");
+				// Readable by every user whatever the umask: another user's taker reads an unreadable claim as stale.
+				try { fchmodSync(fd, 0o644); } catch { /* Windows */ }
 				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (pi)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
 				closeSync(fd);
 				return null;

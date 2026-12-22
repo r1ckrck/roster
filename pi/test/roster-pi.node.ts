@@ -1,6 +1,6 @@
 // roster-pi against a fake Pi, a fake hall and a temporary home folder. Run: node --test pi/test/roster-pi.node.ts
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -175,6 +175,8 @@ test("a gpu command takes the shared claim, with its process, and frees it when 
 	const c = JSON.parse(readFileSync(claim, "utf8"));
 	assert.equal(c.sessionId, "pi:p-1");
 	assert.equal(c.pid, process.pid);
+	// Readable by every user whatever the umask (not on Windows, which has no such modes).
+	if (process.platform !== "win32") assert.equal(statSync(claim).mode & 0o777, 0o644);
 	// tool_execution_end fires for a call blocked or aborted after tool_call too; tool_result does not.
 	await t.fire("tool_execution_end", { toolCallId: "a" });
 	assert.equal(existsSync(claim), false);

@@ -136,7 +136,9 @@ since() {
 # exactly as long as the command, whatever kills which.
 [ "$mode" = take ] || pid=$$
 owner="process:$host:$pid"
-label=${as:-"roster-hold ${note:-${*:-$resource}}"}
+# Without --as or --note, the program's name only: the claim is world-readable, and arguments can carry secrets.
+label=${as:-"roster-hold ${note:-${1:+$(basename -- "$1")}}"}
+label=${label%roster-hold }; label=${label:-roster-hold $resource}
 label=$(printf '%s' "$label" | tr -d '"\\' | cut -c1-80)
 mkdir -p "$dir" 2>/dev/null
 
@@ -144,7 +146,8 @@ deadline=$(( $(date +%s) + wait_s ))
 while :; do
   is_stale && take_over
   body=$(printf '{"sessionId":"%s","name":"%s","since":"%s","pid":%s,"host":"%s","user":"%s"}' "$owner" "$label" "$(since)" "$pid" "$host" "$me")
-  if ( set -o noclobber; printf '%s\n' "$body" > "$path" ) 2>/dev/null; then break; fi
+  # Readable by every user whatever the umask: another user's taker reads an unreadable claim as stale.
+  if ( set -o noclobber; printf '%s\n' "$body" > "$path" ) 2>/dev/null; then chmod 644 "$path" 2>/dev/null; break; fi
   if [ "$(date +%s)" -ge "$deadline" ]; then
     echo "roster-hold: $resource is held by $(holder) (claim refreshed $(age_of "$path")s ago). Wait with --wait, or if it is stuck, free it with /roster free $resource in Claude Code." >&2
     exit 3
