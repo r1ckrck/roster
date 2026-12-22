@@ -260,6 +260,24 @@ test('a project resource keeps its case when freed, and its free stays in this p
   expect(w.files.has(`${HOME}/.claude/roster/freed.json`)).toBe(false)
 })
 
+test('a holder whose roster stopped, its session still running, stops holding after 3 minutes; the waiter is woken', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  world(on, baseFiles({
+    [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle'),
+    // art-1 stays in the session list (baseFiles), but its card is never rewritten.
+    [`${LIVE}/art-1.json`]: peerCard({ holds: [buildHold] }),
+    [`${ROOT}/.claude/roster.json`]: JSON.stringify({ holds: { build: ['npm run build'] } }),
+  }))
+  on('tool.call', () => ({ result: { stdout: 'ok', stderr: '', interrupted: false } }))
+  const sent = captureSends(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect((await $.tool.call({ tool: 'Bash', command: 'npm run build' })).deny ?? '').toContain('This command has not run')
+  await clock.advance(2 * 60_000)
+  expect(sent.map(m => m.text).join('\n')).not.toContain('is free now')
+  await clock.advance(2 * 60_000)
+  expect(sent.map(m => m.text).join('\n')).toContain('roster: build is free now')
+})
+
 test('a command that ran once its resource was free is not woken for it afterwards', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const w = world(on, baseFiles({

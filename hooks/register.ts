@@ -708,8 +708,14 @@ function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: stri
   return lines.length ? { ...r, context: [...(r.context ?? []), lines.join('\n')] } : r
 }
 
-/** Peers holding a project resource, less holds the person freed with `/roster free`. */
-const holdersOf = (s: State, resource: string) => s.peers.filter(p => p.card?.holds.some(h => h.resource === resource && !isFreed(h, s.projectFreed)))
+/**
+ * Peers holding a project resource, less holds the person freed with `/roster free`, and less the holds of
+ * a card not refreshed for HEARTBEAT_STALE_MS: a working roster rewrites its card every tick, busy or idle,
+ * so a silent one is a session whose roster has stopped, and its holds would otherwise never go.
+ */
+const holdersOf = (s: State, resource: string, now: number) => s.peers.filter(p =>
+  p.card && now - (Date.parse(p.card.updatedAt) || 0) < HEARTBEAT_STALE_MS &&
+  p.card.holds.some(h => h.resource === resource && !isFreed(h, s.projectFreed)))
 
 async function lastMachineRuns($: $, s: State): Promise<MachineRun[]> {
   const out: MachineRun[] = []
@@ -872,10 +878,10 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
     }
     if (s.holds.some(h => h.resource === resource)) return `roster: you already hold ${resource}.`
     await refresh($, s, false)
-    const holders = holdersOf(s, resource)
+    const now = await $.clock.now()
+    const holders = holdersOf(s, resource, now)
     // Held by a peer: no second holder, as for a command; woken when it frees.
     if (holders.length && mode === 'pause') {
-      const now = await $.clock.now()
       s.paused.set(resource, now)
       return holdWarning(resource, holders, now, 'pause', 'hold')
     }
@@ -910,10 +916,10 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
 /** `/roster free <project resource>`: holds taken before now no longer count, and their holders drop them at their next tick. */
 async function freeProjectResource($: $, s: State, resource: string): Promise<string> {
   await refresh($, s, false)
-  const holders = holdersOf(s, resource).map(p => p.name)
+  const now = await $.clock.now()
+  const holders = holdersOf(s, resource, now).map(p => p.name)
   const mine = s.holds.some(h => h.resource === resource)
   if (!holders.length && !mine) return `roster: nobody here holds ${resource}.`
-  const now = await $.clock.now()
   const freed = { ...s.projectFreed, [resource]: iso(now) }
   try {
     await $.fs.write(projectFreedPath(s), JSON.stringify(freed, null, 2) + '\n')
@@ -1219,7 +1225,7 @@ async function tick($: $, s: State): Promise<void> {
     }
     // A project resource that stopped one of this session's commands is free: wake it, or its next step hears it.
     for (const [r, at] of [...s.paused]) {
-      if (holdersOf(s, r).length) continue
+      if (holdersOf(s, r, now).length) continue
       s.paused.delete(r)
       if (now - at > PAUSE_WAKE_MS || !(await wakeSelf($, s, projectFreeText(r)))) s.personal.push(projectFreeText(r))
     }
@@ -1406,11 +1412,11 @@ export const register: Register = (on, options) => {
       }
 
       for (const resource of resources) {
-        const holders = holdersOf(s, resource)
+        const holders = holdersOf(s, resource, now)
         if (!holders.length) continue
         // Held by a peer: it never runs, however often it is tried. The session is woken as each frees.
         if (mode === 'pause') {
-          for (const r of resources) if (holdersOf(s, r).length) s.paused.set(r, now)
+          for (const r of resources) if (holdersOf(s, r, now).length) s.paused.set(r, now)
           for (const r of claimed) await releaseLock($, s, r)
           const queued = drainAll(s)
           return { deny: [holdWarning(resource, holders, now, 'pause'), ...(queued ? [queued] : [])].join('\n') }
