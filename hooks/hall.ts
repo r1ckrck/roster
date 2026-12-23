@@ -29,6 +29,9 @@ export type Hall = {
   inflight: Promise<boolean> | null
   /** Why the last call failed, as the agent and the log read it; null after a success. */
   lastError: string | null
+  /** The first failed sync since the last success that hall did not answer, and whether that outage was logged. */
+  downSince: number | null
+  downLogged: boolean
   /** The api /v1/health reported at start, null until it answers. */
   api: string | null
 }
@@ -38,7 +41,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, api: null }
+  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, downLogged: false, api: null }
 }
 
 async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
@@ -62,10 +65,25 @@ export async function checkApi($: $, h: Hall): Promise<void> {
   } catch { /* the next sync says whether hall is there */ }
 }
 
-/** Records a failure once in the debug log, and keeps it for the agent's next send. */
+/** How long hall must stay unreachable before it is logged: hall's own online window, when the card shows offline. */
+export const OUTAGE_LOG_MS = 120_000
+
+/** Records an answer that says something is wrong (a 401, a 403) once in the debug log, and keeps it for the agent's next send. */
 function failed($: $, h: Hall, why: string): false {
   if (h.lastError !== why) $.ui.log(`roster: hall sync failed: ${why}`)
   h.lastError = why
+  return false
+}
+
+/** No answer: a flaky link drops and recovers within a tick or two, so only an outage of OUTAGE_LOG_MS is logged, once. */
+async function unreachable($: $, h: Hall, why: string): Promise<false> {
+  h.lastError = why
+  const now = await $.clock.now()
+  h.downSince ??= now
+  if (!h.downLogged && now - h.downSince >= OUTAGE_LOG_MS) {
+    $.ui.log(`roster: hall not reachable for ${Math.round((now - h.downSince) / 60_000)} min: ${why}`)
+    h.downLogged = true
+  }
   return false
 }
 
@@ -96,9 +114,12 @@ async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
     }
     h.synced.add(card.sessionId)
     h.lastError = null
+    if (h.downLogged) $.ui.log('roster: hall reachable again.')
+    h.downSince = null
+    h.downLogged = false
     return true
   } catch (err) {
-    return failed($, h, `not reachable (${String(err)})`)
+    return unreachable($, h, `not reachable (${String(err)})`)
   }
 }
 

@@ -11,14 +11,14 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
 function world(on: On, files: Record<string, string>, dirty = '', env: Record<string, string> = {}): World {
-  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], landed: [], alive: new Set([4242]) }
+  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], landed: [], logs: [], alive: new Set([4242]) }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
   let seq = 1
@@ -107,7 +107,7 @@ function world(on: On, files: Record<string, string>, dirty = '', env: Record<st
   })
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
   on('ui.toast', ($, e) => { w.toasts.push(e.text); return { value: undefined } })
-  on('ui.log', () => ({ value: undefined }))
+  on('ui.log', ($, e) => { w.logs.push(String((e as { text?: unknown }).text ?? '')); return { value: undefined } })
   on('tool.register', ($, e) => { w.tools.push(e.name); return { value: { tool: e.name } } })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
@@ -1112,6 +1112,33 @@ test('every tool is registered before start-up work: remote control fixes a sess
   fakeHall(on)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
   expect(w.toolsAtHostname).toEqual(['board', 'hold', 'release', 'update', 'wait', 'send', 'list', 'thread'])
+})
+
+test('hall unreachable is logged only after 2 minutes, once, with one line when it is back; a refusal at once', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  const h = fakeHall(on)
+  let down = false
+  h.answer = path => { if (down && path === '/v1/sync') throw new Error('no complete answer within 5000ms'); return undefined }
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const hallLogs = () => w.logs.filter(l => l.includes('hall'))
+  // A flaky link: down for 90 s, then back. Silent.
+  down = true
+  for (let i = 0; i < 3; i++) await clock.advance(30_000)
+  down = false
+  await clock.advance(30_000)
+  expect(hallLogs()).toEqual([])
+  // A real outage: logged once, at 2 minutes; then one line when it is back.
+  down = true
+  for (let i = 0; i < 8; i++) await clock.advance(30_000)
+  down = false
+  await clock.advance(30_000)
+  expect(hallLogs().filter(l => l.includes('not reachable for 2 min')).length).toBe(1)
+  expect(hallLogs().filter(l => l === 'roster: hall reachable again.').length).toBe(1)
+  // hall answers, but refuses: logged at once.
+  h.answer = path => (path === '/v1/sync' ? { status: 401, body: { error: 'unauthorized', message: 'bad token' } } : undefined)
+  await clock.advance(30_000)
+  expect(hallLogs().at(-1)).toBe('roster: hall sync failed: 401 unauthorized: bad token')
 })
 
 test('without a hall client file, roster registers no hall tools and makes no call', async ($, on) => {
