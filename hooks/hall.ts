@@ -32,6 +32,9 @@ export type Hall = {
   /** The first failed sync since the last success that hall did not answer, and whether that outage was logged. */
   downSince: number | null
   downLogged: boolean
+  /** The last failed sync hall did not answer, and the last refusal logged (a 401, a 403). */
+  lastDownAt: number | null
+  lastRefusal: string | null
   /** The api /v1/health reported at start, null until it answers. */
   api: string | null
 }
@@ -41,7 +44,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, downLogged: false, api: null }
+  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, downLogged: false, lastDownAt: null, lastRefusal: null, api: null }
 }
 
 async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
@@ -70,8 +73,12 @@ export const OUTAGE_LOG_MS = 120_000
 
 /** Records an answer that says something is wrong (a 401, a 403) once in the debug log, and keeps it for the agent's next send. */
 function failed($: $, h: Hall, why: string): false {
-  if (h.lastError !== why) $.ui.log(`roster: hall sync failed: ${why}`)
+  if (h.lastRefusal !== why) $.ui.log(`roster: hall sync failed: ${why}`)
+  h.lastRefusal = why
   h.lastError = why
+  // hall answered: it is reachable, so any outage ends here.
+  h.downSince = null
+  h.downLogged = false
   return false
 }
 
@@ -79,6 +86,9 @@ function failed($: $, h: Hall, why: string): false {
 async function unreachable($: $, h: Hall, why: string): Promise<false> {
   h.lastError = why
   const now = await $.clock.now()
+  // Failures further apart than three ticks (a machine that slept between them) start a new outage.
+  if (h.lastDownAt !== null && now - h.lastDownAt > 90_000) { h.downSince = null; h.downLogged = false }
+  h.lastDownAt = now
   h.downSince ??= now
   if (!h.downLogged && now - h.downSince >= OUTAGE_LOG_MS) {
     $.ui.log(`roster: hall not reachable for ${Math.round((now - h.downSince) / 60_000)} min: ${why}`)
@@ -114,9 +124,11 @@ async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
     }
     h.synced.add(card.sessionId)
     h.lastError = null
+    h.lastRefusal = null
     if (h.downLogged) $.ui.log('roster: hall reachable again.')
     h.downSince = null
     h.downLogged = false
+    h.lastDownAt = null
     return true
   } catch (err) {
     return unreachable($, h, `not reachable (${String(err)})`)

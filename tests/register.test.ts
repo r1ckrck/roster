@@ -1128,17 +1128,30 @@ test('hall unreachable is logged only after 2 minutes, once, with one line when 
   down = false
   await clock.advance(30_000)
   expect(hallLogs()).toEqual([])
-  // A real outage: logged once, at 2 minutes; then one line when it is back.
+  // A real outage: logged once, at 2 minutes (not before: the success above reset it); then one line when it is back.
   down = true
-  for (let i = 0; i < 8; i++) await clock.advance(30_000)
+  for (let i = 0; i < 4; i++) await clock.advance(30_000)
+  expect(hallLogs()).toEqual([])
+  for (let i = 0; i < 4; i++) await clock.advance(30_000)
   down = false
   await clock.advance(30_000)
   expect(hallLogs().filter(l => l.includes('not reachable for 2 min')).length).toBe(1)
   expect(hallLogs().filter(l => l === 'roster: hall reachable again.').length).toBe(1)
-  // hall answers, but refuses: logged at once.
-  h.answer = path => (path === '/v1/sync' ? { status: 401, body: { error: 'unauthorized', message: 'bad token' } } : undefined)
+  // hall answers, but refuses: logged at once, and once while it keeps refusing between drops.
+  const refuse = (path: string) => (path === '/v1/sync' ? { status: 401, body: { error: 'unauthorized', message: 'bad token' } } : undefined)
+  h.answer = refuse
   await clock.advance(30_000)
   expect(hallLogs().at(-1)).toBe('roster: hall sync failed: 401 unauthorized: bad token')
+  h.answer = path => { if (path === '/v1/sync') throw new Error('drop'); return undefined }
+  await clock.advance(30_000)
+  h.answer = refuse
+  await clock.advance(30_000)
+  expect(hallLogs().filter(l => l.includes('401')).length).toBe(1)
+  // A refusal ended the outage: a new drop is not logged at once.
+  h.answer = path => { if (path === '/v1/sync') throw new Error('drop'); return undefined }
+  const before = hallLogs().length
+  await clock.advance(30_000)
+  expect(hallLogs().length).toBe(before)
 })
 
 test('without a hall client file, roster registers no hall tools and makes no call', async ($, on) => {
