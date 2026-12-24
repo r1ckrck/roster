@@ -54,6 +54,8 @@ export type Card = {
   notes: string[]
   changed: string[]
   changedTotal: number
+  /** `edits`: only what the Edit and Write tools changed (no git here, or too many changes to check). */
+  changedFrom?: 'edits'
   holds: Hold[]
 }
 
@@ -327,6 +329,7 @@ export function parseCard(text: string): Card | null {
       notes: Array.isArray(c.notes) ? c.notes.filter(n => typeof n === 'string') : [],
       changed: Array.isArray(c.changed) ? c.changed.filter(n => typeof n === 'string') : [],
       changedTotal: typeof c.changedTotal === 'number' ? c.changedTotal : 0,
+      ...(c.changedFrom === 'edits' ? { changedFrom: 'edits' as const } : {}),
       holds: Array.isArray(c.holds) ? c.holds.filter(h => typeof h?.resource === 'string') : [],
     }
   } catch {
@@ -528,11 +531,36 @@ export function renderStartNote(
   return lines.join('\n')
 }
 
+/** A span when one of this session's own shell commands ran; `end` null while it runs. */
+export type Window = { start: number; end: number | null }
+
+/** A file's change within this much of a command's start or end counts as the command's. */
+export const WINDOW_PAD_MS = 2_000
+
+/**
+ * The dirty files a session's own shell commands most likely changed: a modification time that moved
+ * since the session's start (or the file was clean then) and falls inside one of its command windows.
+ * Evidence, not proof: two sessions busy at once can both claim one change, and a write that is no
+ * command's (a person, an editor) is no session's. Nothing may refuse or block on it.
+ */
+export function attributeChanges(
+  stamps: ReadonlyMap<string, number>, baseline: ReadonlyMap<string, number>, windows: readonly Window[], startedAt: number, now: number,
+): string[] {
+  const out: string[] = []
+  for (const [path, m] of stamps) {
+    if (baseline.get(path) === m || m < startedAt - WINDOW_PAD_MS) continue
+    if (windows.some(w => m >= w.start - WINDOW_PAD_MS && m <= (w.end ?? now) + WINDOW_PAD_MS)) out.push(path)
+  }
+  return out
+}
+
 export function renderBoard(
   me: { card: Card; liveDir: string },
   peers: readonly Peer[],
   runs: readonly Run[],
   now: number,
+  /** This tree's uncommitted files, when known: those on no card get one plain line. */
+  dirty: readonly string[] | null = null,
 ): string {
   const all: Peer[] = [{ sessionId: me.card.sessionId, name: me.card.name, status: me.card.status, card: me.card }, ...peers]
   const l = labels(all)
@@ -545,10 +573,18 @@ export function renderBoard(
     if (c.changed.length) {
       const shown = c.changed.slice(0, 8)
       const more = Math.max(c.changedTotal, c.changed.length) - shown.length
-      out.push(`  changed: ${shown.join(', ')}${more > 0 ? ` (+${more} more)` : ''}`)
+      out.push(`  changed${c.changedFrom === 'edits' ? ' (by Edit and Write only)' : ''}: ${shown.join(', ')}${more > 0 ? ` (+${more} more)` : ''}`)
+      // A file another card lists too: both sessions' commands ran when it changed.
+      const shared = c.changed.filter(f => all.some(o => o !== p && o.card?.changed.includes(f)))
+      if (shared.length) out.push(`  also on another card: ${shared.slice(0, 5).join(', ')}`)
     }
     for (const h of c.holds) if (h.filesTotal) out.push(`  ${h.resource} will include ${h.filesTotal} changed file${h.filesTotal === 1 ? '' : 's'}`)
     for (const n of c.notes) out.push(`  note: ${n}`)
+  }
+  if (dirty) {
+    const carded = new Set(all.flatMap(p => p.card?.changed ?? []))
+    const rest = dirty.filter(f => !carded.has(f))
+    if (rest.length) out.push(`uncommitted here, on no card (you, an editor or another tool): ${rest.slice(0, 5).join(', ')}${rest.length > 5 ? ` (+${rest.length - 5} more)` : ''}`)
   }
   if (runs.length) {
     out.push('last runs:')

@@ -11,7 +11,7 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; noGit?: boolean; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
@@ -87,7 +87,7 @@ function world(on: On, files: Record<string, string>, dirty = '', env: Record<st
     const done = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     const [cmd, sub] = e.argv
     if (cmd === 'git' && sub === 'rev-parse') return done(0, `${ROOT}\n`)
-    if (cmd === 'git' && sub === 'status') return done(0, w.dirty)
+    if (cmd === 'git' && sub === 'status') return w.noGit ? done(128) : done(0, w.dirty)
     if (cmd === 'git' && sub === 'check-ignore') return done(0)
     if (cmd === 'powershell') { w.files.delete(norm(e.init?.env?.ROSTER_PATH ?? '')); return done(0) }
     if (cmd === 'rm') { w.files.delete(norm(e.argv[2] ?? '')); return done(0) }
@@ -326,6 +326,85 @@ test('a project hold the person freed is dropped by its holder, which is told', 
   expect(own(w).holds).toEqual([])
   const r = await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(JSON.stringify(r)).toContain('the person freed deploy from you')
+})
+
+test('a file a shell command writes is on the card; one dirty before the session, or changed outside its commands, is not', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  // old.ts was uncommitted before the session started.
+  const w = world(on, baseFiles({ [`${ROOT}/old.ts`]: 'x' }), ' M old.ts\0')
+  w.mtimes.set(`${ROOT}/old.ts`, T0 - 600_000)
+  on('tool.call', ($, e) => {
+    // The command writes gen.ts: it turns up dirty, modified while the command runs.
+    if ((e as { command?: string }).command === 'node gen.js') {
+      w.files.set(`${ROOT}/gen.ts`, 'y')
+      w.mtimes.set(`${ROOT}/gen.ts`, T0 + 5_000)
+      w.dirty = ' M old.ts\0?? gen.ts\0'
+    }
+    return { result: { stdout: '', stderr: '', interrupted: false } }
+  })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(5_000)
+  await $.tool.call({ tool: 'Bash', command: 'node gen.js' })
+  await clock.advance(30_000)
+  expect(own(w).changed).toEqual(['gen.ts'])
+  // The person's editor saves notes.md a minute later, between commands: no session's.
+  w.files.set(`${ROOT}/notes.md`, 'z')
+  w.mtimes.set(`${ROOT}/notes.md`, T0 + 70_000)
+  w.dirty = ' M old.ts\0?? gen.ts\0?? notes.md\0'
+  await clock.advance(30_000)
+  expect(own(w).changed).toEqual(['gen.ts'])
+  const board = JSON.stringify(await $.tool.call({ tool: 'mcp__roster__board' }))
+  expect(board).toContain('uncommitted here, on no card (you, an editor or another tool): old.ts, notes.md')
+  // A commit takes it off the card.
+  w.dirty = ' M old.ts\0?? notes.md\0'
+  await clock.advance(30_000)
+  expect(own(w).changed).toEqual([])
+})
+
+test('a file on two cards is marked on both: both sessions\' commands ran when it changed', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({ [`${LIVE}/art-1.json`]: peerCard({ changed: ['gen.ts'], changedTotal: 1 }) }))
+  on('tool.call', () => {
+    w.files.set(`${ROOT}/gen.ts`, 'y'); w.mtimes.set(`${ROOT}/gen.ts`, T0 + 1_000); w.dirty = '?? gen.ts\0'
+    return { result: { stdout: '', stderr: '', interrupted: false } }
+  })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  await clock.advance(30_000)
+  const board = JSON.stringify(await $.tool.call({ tool: 'mcp__roster__board' }))
+  expect(board.split('also on another card: gen.ts').length - 1).toBe(2)
+})
+
+test('a background job\'s writes are its session\'s until the session list says idle', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({ [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'shell') }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'npm run watch', run_in_background: true })
+  // Written by the job after the call returned, while the session still has a shell running.
+  w.files.set(`${ROOT}/dist.js`, 'a')
+  w.mtimes.set(`${ROOT}/dist.js`, T0 + 20_000)
+  w.dirty = '?? dist.js\0'
+  await clock.advance(45_000)
+  expect(own(w).changed).toEqual(['dist.js'])
+  // The job ended: the session list says idle. A write after that is not the job's.
+  w.files.set(`${SESSIONS}/1.json`, registry('me-1', 'agent-me', native(ROOT), 'idle'))
+  await clock.advance(30_000)
+  w.files.set(`${ROOT}/other.js`, 'b')
+  w.mtimes.set(`${ROOT}/other.js`, T0 + 80_000)
+  w.dirty = '?? dist.js\0?? other.js\0'
+  await clock.advance(30_000)
+  expect(own(w).changed).toEqual(['dist.js'])
+})
+
+test('without git, the card lists Edit and Write changes and says so', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles())
+  w.noGit = true
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false } }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Write', file_path: native(`${ROOT}/a.ts`), content: 'x' })
+  expect(own(w).changedFrom).toBe('edits')
 })
 
 test('a free resource is held while its command runs', async ($, on) => {

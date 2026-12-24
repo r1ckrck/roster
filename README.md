@@ -23,7 +23,7 @@ Needs Claude Code 2.1.339 or later (the mod API is early access). Peer messaging
 | When | roster |
 |---|---|
 | A session opens | Writes its card in `<project>/.claude/live/<session-id>.json` and gives the agent a short note: its name, where the cards are, one line per agent already there. |
-| The agent edits a file | Adds it to the card's changed files. Committed files drop off, whoever commits them. |
+| The agent changes a file | Adds it to the card's changed files: by the Edit, Write or NotebookEdit tool, or from the shell (`sed`, a generator, a build), told by git status and the file's modification time falling while one of the agent's own commands ran, a background job's until the session is idle again. Committed files drop off, whoever commits them. |
 | The agent edits a file a peer has also changed | Adds one line after the edit, once per file and peer. Both can keep editing. |
 | A command or hold needs a resource a peer holds | Stops it, with the holder's name and how long they have had it; it runs only once the resource is free, however often it is tried. The agent waits for roster's note, which wakes it if its turn is over (within an hour of its last try; later the note waits for its next step), or asks the holder. A holder whose session ends loses the hold within about a minute (3 for another OS user's session), and one whose roster stops answering within 3 minutes; a live holder that never releases is the person's to clear with `/roster free <resource>` (see Settings). |
 | A command holds a resource | Marks the hold on the card while it runs, then records the run in `runs/<resource>.json`: who, when, whether it worked, which changed files went in. |
@@ -122,9 +122,10 @@ One, in `/config` under roster:
 
 ## Limits
 
-- Files changed by shell commands (`sed`, a generator) are not tracked; only the Edit, Write and NotebookEdit tools are.
+- A shell change is the agent's by its timing, which is evidence, not proof: a change you or an editor make while the agent's command runs is listed as the agent's, two agents whose commands run at once can both list one file (the board marks it "also on another card"), and a change made between commands (by you, an editor, a Pi agent) is on no card, and listed once on the board as uncommitted here, on no card. Nothing refuses or blocks on it; build nothing that does.
+- With over 500 uncommitted files, only the Edit, Write and NotebookEdit tools' changes are tracked, and the card says so.
 - One machine only: cards are files, and liveness comes from Claude Code's local session list (`~/.claude/sessions`). That list belongs to Claude Code and may change; roster then falls back to each card's own heartbeat, and a dead card lingers up to ten minutes.
-- Outside git, changed files are the agent's latest edits rather than uncommitted ones.
+- Outside git, changed files are the agent's latest edits rather than uncommitted ones, by those tools only; the card says so.
 - Several OS users can share a folder: each card names the Claude folder it came from, and a card from another user's Claude folder goes by its heartbeat, since that user's sessions are not in this one's list.
 - Machine holds and lines are seen by sessions that share one Claude folder (one OS user, or one `CLAUDE_CONFIG_DIR`); with a shared `lockDir`, the one-at-a-time claim also holds across users, harnesses and `roster-hold`, and a refused agent is told who holds it. They see only what agents run or declare: a render started by hand in Blender or ComfyUI's own app is invisible.
 

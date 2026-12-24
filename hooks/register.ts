@@ -1,7 +1,7 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
-  WAIT_MAX_MIN, FIRST_CLAIM_MS, LOOK_MAX_MS, addMachineRun, aheadInLine, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, LOOK_MAX_MS, addMachineRun, aheadInLine, attributeChanges, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard, projectFreeText,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
@@ -13,12 +13,19 @@ import { checkApi, endSession, list as hallList, markShown, openHall, send as ha
 import type { Hall } from './hall.ts'
 import type { Message } from './hall-types.ts'
 import type {
-  Card, ClaimSigns, Config, Hold, Lock, MachineCard, MachinePeer, MachineRun, Peer, Ready, RegistryEntry, Run, Snapshot, Wait, WakeReason,
+  Card, ClaimSigns, Config, Hold, Lock, MachineCard, MachinePeer, MachineRun, Peer, Ready, RegistryEntry, Run, Snapshot, Wait, WakeReason, Window,
 } from './core.ts'
 
 type $ = EngineInterface
 
 const TICK_MS = 30_000
+/** Past this many uncommitted files, only Edit and Write changes are tracked: one stat per file each tick. */
+const CHANGES_CHECK_MAX = 500
+/** A new folder's files are listed one by one (`--untracked-files=all`) only below this many entries. */
+const UNTRACKED_LIST_MAX = 300
+/** A finished command's window is kept this long: the tick looks every 30 s. */
+const WINDOW_KEEP_MS = 30 * 60_000
+
 /** A session stopped by a project hold is woken when it frees, within this long; later it only gets the note. */
 const PAUSE_WAKE_MS = 60 * 60_000
 const WAIT_POLL_MS = 5_000
@@ -45,6 +52,17 @@ type State = {
   ready: Ready | null
   notes: string[]
   edited: string[]
+  /** This session's own shell commands, for telling its changes from others' (evidence, not proof). */
+  windows: Window[]
+  /** A background shell job of this session's started then; open until the session list says idle. */
+  bgSince: number | null
+  /** Each dirty file's modification time when the session started; null until first read. */
+  baseline: Map<string, number> | null
+  /** Dirty files its commands' windows cover, most recent last. */
+  shellChanged: string[]
+  /** This tree's uncommitted files at the last check, null when not known (no git, or too many). */
+  dirty: string[] | null
+  changedFrom: 'git' | 'edits'
   changed: string[]
   holds: Hold[]
   config: Config
@@ -191,21 +209,68 @@ async function gitDirty($: $, s: State): Promise<string[] | null> {
   if (!s.isGit) return null
   try {
     const r = await $.process.run(['git', 'status', '--porcelain', '-z'], { cwd: s.gitTop })
-    return r.exitCode === 0 ? parseGitStatus(r.stdout) : null
+    if (r.exitCode !== 0) return null
+    const dirty = parseGitStatus(r.stdout)
+    // A new folder shows as "dir/": list its files when there are few, so a file written into it is seen.
+    if (!dirty.some(d => d.endsWith('/')) || dirty.length > UNTRACKED_LIST_MAX) return dirty
+    const all = await $.process.run(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: s.gitTop })
+    return all.exitCode === 0 ? parseGitStatus(all.stdout) : dirty
   } catch {
     return null
   }
 }
 
-/** Changed files: what this session edited that git still sees as changed. */
+/**
+ * Changed files: what this session edited, and the dirty files its shell commands' windows cover (any tool
+ * that writes from the shell), while git still sees them changed. Without git, or past CHANGES_CHECK_MAX
+ * dirty files, only what Edit and Write changed.
+ */
 async function refreshChanged($: $, s: State): Promise<void> {
   const dirty = await gitDirty($, s)
-  if (dirty === null) {
+  if (dirty === null || dirty.length > CHANGES_CHECK_MAX) {
+    s.changedFrom = 'edits'
+    s.dirty = null
+    if (dirty) s.edited = s.edited.filter(f => isDirty(f, dirty, s.isWin))
     s.changed = s.edited.slice(-MAX_CHANGED).reverse()
     return
   }
+  s.changedFrom = 'git'
+  s.dirty = dirty
+  const now = await $.clock.now()
+  const stamps = new Map<string, number>()
+  for (const f of dirty) {
+    if (f.endsWith('/')) continue
+    const st = await $.fs.stat(`${s.gitTop}/${f}`).catch(() => null)
+    if (st?.mtimeMs !== undefined) stamps.set(f, st.mtimeMs)
+  }
+  if (s.baseline === null) s.baseline = stamps
+  else {
+    // A background job runs until the session list says idle: its window stays open until then.
+    if (s.bgSince !== null && s.status === 'idle') { s.windows.push({ start: s.bgSince, end: now }); s.bgSince = null }
+    const windows = s.bgSince === null ? s.windows : [...s.windows, { start: s.bgSince, end: null }]
+    const found = attributeChanges(stamps, s.baseline, windows, s.startedAt, now)
+      .sort((a, b) => (stamps.get(a) ?? 0) - (stamps.get(b) ?? 0))
+    for (const f of found) s.shellChanged = [...s.shellChanged.filter(x => x !== f), f]
+    s.windows = s.windows.filter(w => w.end === null || now - w.end < WINDOW_KEEP_MS)
+  }
   s.edited = s.edited.filter(f => isDirty(f, dirty, s.isWin))
-  s.changed = s.edited.slice().reverse()
+  s.shellChanged = s.shellChanged.filter(f => isDirty(f, dirty, s.isWin))
+  const mine = [...s.shellChanged.filter(f => !s.edited.includes(f)), ...s.edited]
+  s.changed = mine.reverse()
+}
+
+/** Times one of this session's shell commands, and notes a background job it starts. */
+async function timedShell<R extends ToolCallResult>($: $, s: State, e: { run_in_background?: unknown }, run: () => Promise<R>): Promise<R> {
+  const w: Window = { start: await $.clock.now(), end: null }
+  s.windows.push(w)
+  try {
+    const r = await run()
+    const moved = typeof (r.result as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId === 'string'
+    if (r.deny === undefined && (e.run_in_background === true || moved)) s.bgSince ??= w.start
+    return r
+  } finally {
+    w.end = await $.clock.now()
+  }
 }
 
 async function readConfig($: $, s: State): Promise<Config> {
@@ -230,6 +295,7 @@ function cardOf(s: State, now: number): Card {
     notes: s.notes,
     changed: s.changed.slice(0, MAX_CHANGED),
     changedTotal: s.changed.length,
+    ...(s.changedFrom === 'edits' ? { changedFrom: 'edits' as const } : {}),
     holds: s.holds,
   }
 }
@@ -765,7 +831,7 @@ async function board($: $, s: State): Promise<string> {
   const machine = renderMachineBoard(
     { name: s.name, root: s.root, holds: s.mholds, waiting: s.waiting }, s.mpeers, await lastMachineRuns($, s), s.freed, now,
   )
-  return [renderBoard({ card: cardOf(s, now), liveDir: s.liveDir }, s.peers, runs, now), ...machine].join('\n')
+  return [renderBoard({ card: cardOf(s, now), liveDir: s.liveDir }, s.peers, runs, now, s.dirty), ...machine].join('\n')
 }
 
 /** What stops this session taking a one-at-a-time resource: a holder, someone ahead in line, or a fresh claim. */
@@ -1128,7 +1194,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
   const s: State = {
     isWin, configDir, cwd: normPath(cwd), root, gitTop, isGit, liveDir, runsDir: `${liveDir}/runs`,
     sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, isRemoteSpawn: false, startedAt: await $.clock.now(),
-    humanAt: null, ready: null, notes: [], edited: [], changed: [], holds: [],
+    humanAt: null, ready: null, notes: [], edited: [], windows: [], bgSince: null, baseline: null, shellChanged: [], dirty: null, changedFrom: 'git', changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
     warnedShared: new Set(), paused: new Map(), projectFreed: {}, tick: null,
     machineDir: `${configDir}/roster/machine`, machineRunsDir: `${configDir}/roster/runs`, lockDir: `${configDir}/roster/locks`,
@@ -1395,7 +1461,7 @@ export const register: Register = (on, options) => {
       const resources = matchHolds(command, s.config)
       const machine = matchMachine(command, s.config)
       if (!resources.length && !machine.take.length && !machine.stop.length) {
-        const r = await next(e)
+        const r = await timedShell($, s, e, () => next(e))
         if (touchesGit) { await refreshChanged($, s); void persist($, s) }
         return withNotes($, s, e, r)
       }
@@ -1470,7 +1536,7 @@ export const register: Register = (on, options) => {
       let ok: boolean | null = null
       let ran = false
       try {
-        const r = await next(e)
+        const r = await timedShell($, s, e, () => next(e))
         ran = r.deny === undefined
         ok = ran ? !r.isError : null
         // Past its timeout, or by Ctrl+B, the engine moves a running command to the background: it is still running.
