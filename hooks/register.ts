@@ -23,6 +23,8 @@ const TICK_MS = 30_000
 const CHANGES_CHECK_MAX = 500
 /** A new folder's files are listed one by one (`--untracked-files=all`) only below this many entries. */
 const UNTRACKED_LIST_MAX = 300
+/** A background job's window lasts until the session is idle, or this long at most. */
+const BG_WINDOW_MAX_MS = 10 * 60_000
 /** A finished command's window is kept this long: the tick looks every 30 s. */
 const WINDOW_KEEP_MS = 30 * 60_000
 
@@ -63,6 +65,8 @@ type State = {
   /** This tree's uncommitted files at the last check, null when not known (no git, or too many). */
   dirty: string[] | null
   changedFrom: 'git' | 'edits'
+  /** The untracked folders whose full listing went over CHANGES_CHECK_MAX: not listed again while they stand. */
+  tooManyUntracked: string | null
   changed: string[]
   holds: Hold[]
   config: Config
@@ -210,11 +214,17 @@ async function gitDirty($: $, s: State): Promise<string[] | null> {
   try {
     const r = await $.process.run(['git', 'status', '--porcelain', '-z'], { cwd: s.gitTop })
     if (r.exitCode !== 0) return null
-    const dirty = parseGitStatus(r.stdout)
-    // A new folder shows as "dir/": list its files when there are few, so a file written into it is seen.
-    if (!dirty.some(d => d.endsWith('/')) || dirty.length > UNTRACKED_LIST_MAX) return dirty
+    // roster's own files are never a change of the agent's (the Edit path skips them too).
+    const dirty = parseGitStatus(r.stdout).filter(f => !isInside(`${s.gitTop}/${f}`, s.liveDir, s.isWin) && !isInside(s.liveDir, `${s.gitTop}/${f}`, s.isWin))
+    // A new folder shows as "dir/": list its files when there are few, so a file written into it is seen;
+    // a folder too big to list (a .venv, a new build/) stays one entry, and is not listed again while it stands.
+    const folders = dirty.filter(d => d.endsWith('/')).join('\0')
+    if (!folders || dirty.length > UNTRACKED_LIST_MAX || folders === s.tooManyUntracked) return dirty
     const all = await $.process.run(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: s.gitTop })
-    return all.exitCode === 0 ? parseGitStatus(all.stdout) : dirty
+    const listed = all.exitCode === 0 ? parseGitStatus(all.stdout).filter(f => !isInside(`${s.gitTop}/${f}`, s.liveDir, s.isWin)) : null
+    if (listed && listed.length <= CHANGES_CHECK_MAX) return listed
+    s.tooManyUntracked = folders
+    return dirty
   } catch {
     return null
   }
@@ -225,7 +235,7 @@ async function gitDirty($: $, s: State): Promise<string[] | null> {
  * that writes from the shell), while git still sees them changed. Without git, or past CHANGES_CHECK_MAX
  * dirty files, only what Edit and Write changed.
  */
-async function refreshChanged($: $, s: State): Promise<void> {
+async function refreshChanged($: $, s: State, full = true): Promise<void> {
   const dirty = await gitDirty($, s)
   if (dirty === null || dirty.length > CHANGES_CHECK_MAX) {
     s.changedFrom = 'edits'
@@ -236,6 +246,15 @@ async function refreshChanged($: $, s: State): Promise<void> {
   }
   s.changedFrom = 'git'
   s.dirty = dirty
+  // Edits take git's spelling, so one file is one entry (a path's case can differ on Windows).
+  s.edited = s.edited.map(f => dirty.find(d => (s.isWin ? d.toLowerCase() === f.toLowerCase() : d === f)) ?? f)
+  if (!full) {
+    // After a git command: committed files drop off now; telling new changes waits for the tick.
+    s.edited = s.edited.filter(f => isDirty(f, dirty, s.isWin))
+    s.shellChanged = s.shellChanged.filter(f => isDirty(f, dirty, s.isWin))
+    s.changed = [...s.shellChanged.filter(f => !s.edited.includes(f)), ...s.edited].reverse()
+    return
+  }
   const now = await $.clock.now()
   const stamps = new Map<string, number>()
   for (const f of dirty) {
@@ -245,8 +264,12 @@ async function refreshChanged($: $, s: State): Promise<void> {
   }
   if (s.baseline === null) s.baseline = stamps
   else {
-    // A background job runs until the session list says idle: its window stays open until then.
-    if (s.bgSince !== null && s.status === 'idle') { s.windows.push({ start: s.bgSince, end: now }); s.bgSince = null }
+    // A background job runs until the session list says idle; a long one (a dev server, a watcher) claims
+    // at most BG_WINDOW_MAX_MS, so later changes by others are not taken for its.
+    if (s.bgSince !== null && (s.status === 'idle' || now - s.bgSince > BG_WINDOW_MAX_MS)) {
+      s.windows.push({ start: s.bgSince, end: Math.min(now, s.bgSince + BG_WINDOW_MAX_MS) })
+      s.bgSince = null
+    }
     const windows = s.bgSince === null ? s.windows : [...s.windows, { start: s.bgSince, end: null }]
     const found = attributeChanges(stamps, s.baseline, windows, s.startedAt, now)
       .sort((a, b) => (stamps.get(a) ?? 0) - (stamps.get(b) ?? 0))
@@ -831,7 +854,9 @@ async function board($: $, s: State): Promise<string> {
   const machine = renderMachineBoard(
     { name: s.name, root: s.root, holds: s.mholds, waiting: s.waiting }, s.mpeers, await lastMachineRuns($, s), s.freed, now,
   )
-  return [renderBoard({ card: cardOf(s, now), liveDir: s.liveDir }, s.peers, runs, now, s.dirty), ...machine].join('\n')
+  // This session's own files past the card's first MAX_CHANGED are still its: not "on no card".
+  const dirty = s.dirty?.filter(f => !s.changed.includes(f)) ?? null
+  return [renderBoard({ card: cardOf(s, now), liveDir: s.liveDir }, s.peers, runs, now, dirty), ...machine].join('\n')
 }
 
 /** What stops this session taking a one-at-a-time resource: a holder, someone ahead in line, or a fresh claim. */
@@ -1194,7 +1219,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
   const s: State = {
     isWin, configDir, cwd: normPath(cwd), root, gitTop, isGit, liveDir, runsDir: `${liveDir}/runs`,
     sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, isRemoteSpawn: false, startedAt: await $.clock.now(),
-    humanAt: null, ready: null, notes: [], edited: [], windows: [], bgSince: null, baseline: null, shellChanged: [], dirty: null, changedFrom: 'git', changed: [], holds: [],
+    humanAt: null, ready: null, notes: [], edited: [], windows: [], bgSince: null, baseline: null, shellChanged: [], dirty: null, changedFrom: 'git', tooManyUntracked: null, changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
     warnedShared: new Set(), paused: new Map(), projectFreed: {}, tick: null,
     machineDir: `${configDir}/roster/machine`, machineRunsDir: `${configDir}/roster/runs`, lockDir: `${configDir}/roster/locks`,
@@ -1462,7 +1487,7 @@ export const register: Register = (on, options) => {
       const machine = matchMachine(command, s.config)
       if (!resources.length && !machine.take.length && !machine.stop.length) {
         const r = await timedShell($, s, e, () => next(e))
-        if (touchesGit) { await refreshChanged($, s); void persist($, s) }
+        if (touchesGit) { await refreshChanged($, s, false); void persist($, s) }
         return withNotes($, s, e, r)
       }
 
@@ -1579,7 +1604,7 @@ export const register: Register = (on, options) => {
         if (ran) {
           for (const resource of machine.stop) if (await releaseMachineHold($, s, resource, true, true)) freed.push(resource)
         }
-        await refreshChanged($, s)
+        await refreshChanged($, s, false)
         await persist($, s)
         // Reread who is in line: a long command may have outlasted the read at its start.
         if (freed.length) await refresh($, s, true)

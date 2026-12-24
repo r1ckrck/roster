@@ -11,7 +11,7 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; noGit?: boolean; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; noGit?: boolean; untrackedAll?: string; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
@@ -87,7 +87,7 @@ function world(on: On, files: Record<string, string>, dirty = '', env: Record<st
     const done = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     const [cmd, sub] = e.argv
     if (cmd === 'git' && sub === 'rev-parse') return done(0, `${ROOT}\n`)
-    if (cmd === 'git' && sub === 'status') return w.noGit ? done(128) : done(0, w.dirty)
+    if (cmd === 'git' && sub === 'status') return w.noGit ? done(128) : done(0, e.argv.includes('--untracked-files=all') && w.untrackedAll !== undefined ? w.untrackedAll : w.dirty)
     if (cmd === 'git' && sub === 'check-ignore') return done(0)
     if (cmd === 'powershell') { w.files.delete(norm(e.init?.env?.ROSTER_PATH ?? '')); return done(0) }
     if (cmd === 'rm') { w.files.delete(norm(e.argv[2] ?? '')); return done(0) }
@@ -395,6 +395,53 @@ test('a background job\'s writes are its session\'s until the session list says 
   w.dirty = '?? dist.js\0?? other.js\0'
   await clock.advance(30_000)
   expect(own(w).changed).toEqual(['dist.js'])
+})
+
+test('a long background job claims changes for 10 minutes at most', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  // A dev server: the session list says shell all along.
+  const w = world(on, baseFiles({ [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'shell') }))
+  on('tool.call', () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'npm run dev', run_in_background: true })
+  for (let i = 0; i < 24; i++) await clock.advance(30_000)
+  // Twelve minutes in, the person saves a file: not the server's.
+  w.files.set(`${ROOT}/late.ts`, 'x')
+  w.mtimes.set(`${ROOT}/late.ts`, T0 + 12 * 60_000 + 10_000)
+  w.dirty = '?? late.ts\0'
+  await clock.advance(30_000)
+  expect(own(w).changed).toEqual([])
+})
+
+test('a file dirty at start that a command rewrites is the session\'s; roster\'s own card files never are', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles({ [`${ROOT}/old.ts`]: 'x' }), ' M old.ts\0?? .claude/live/art-1.json\0')
+  w.mtimes.set(`${ROOT}/old.ts`, T0 - 600_000)
+  on('tool.call', () => {
+    w.mtimes.set(`${ROOT}/old.ts`, T0 + 1_000)
+    w.mtimes.set(`${LIVE}/art-1.json`, T0 + 1_000)
+    return { result: { stdout: '', stderr: '', interrupted: false } }
+  })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'sed -i s/a/b/ old.ts' })
+  await clock.advance(30_000)
+  expect(own(w).changed).toEqual(['old.ts'])
+})
+
+test('an untracked folder too big to list stays one entry, and shell changes stay tracked', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, baseFiles())
+  w.dirty = ' M a.ts\0?? .venv/\0'
+  // Its full listing is thousands of files.
+  w.untrackedAll = ' M a.ts\0' + Array.from({ length: 2000 }, (_, i) => `?? .venv/lib/f${i}.py\0`).join('')
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  expect(own(w).changedFrom).toBeUndefined()
+  await $.tool.call({ tool: 'mcp__roster__board' })
+  // Listed once, not on every tick: the folders are unchanged.
+  const listings = () => w.ran.filter(a => a.includes('--untracked-files=all')).length
+  const first = listings()
+  await $.tool.call({ tool: 'mcp__roster__board' })
+  expect(listings()).toBe(first)
 })
 
 test('without git, the card lists Edit and Write changes and says so', async ($, on) => {
