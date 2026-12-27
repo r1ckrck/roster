@@ -49,7 +49,7 @@ git clone https://github.com/r1ckrck/roster.git ~/roster
 SRV_DESK=server-desk      # the desk's session name, the default requester
 SRV_DIR=/opt/desk         # where a worker starts when no folder is given
 SRV_MAX=3                 # workers at once
-SRV_IDLE_MAX=14400        # close after 4h idle (seconds)
+SRV_IDLE_MAX=28800        # close after 8h with nothing in its transcript (seconds)
 SRV_HALL_WAIT=45          # with hall set up: wait up to this for a new worker's first sync
 ```
 
@@ -94,7 +94,7 @@ systemctl --user list-timers | grep srv-reap
 |---|---|
 | `srv-spawn <task> [dir] "<brief>" [--from <peer>] [--multi]` | Starts `claude --name srv-<task> --remote-control srv-<task> --permission-mode auto` in tmux (`-L srv`), with a brief naming the worker, its task, its requester and how to finish. Records it in `~/.local/state/srv/`. Where hall is set up (`~/.config/hall/client.json`), it prints the name only once the worker is in hall's directory, or after `SRV_HALL_WAIT` seconds. Exits 0 started, 2 usage, 3 already running (prints the name to reuse), 4 at capacity, 5 folder not trusted, 6 failed to start, checked in that order. |
 | `srv-done` | Run by a worker when its whole task is done. Marks its record; it can't close its own session, since auto mode blocks an agent from killing a job it didn't start. |
-| `srv-reap` | Run by the timer. Closes recorded workers that are done, gone, dead, or idle longer than `SRV_IDLE_MAX`, then clears their records. A busy worker is never closed: one that looks stuck is yours to close (`srv-list` shows it). It only acts on records, so sessions it didn't start are never touched. |
+| `srv-reap` | Run by the timer. Closes recorded workers that are done, gone, dead, or idle longer than `SRV_IDLE_MAX`, then clears their records. Idle means nothing written to the worker's transcript (no message, tool call or result, its subagents' included) for that long, whatever its status says: a worker stuck on a hung tool or an unanswered prompt closes, and one that keeps working stays however long it runs. Before its transcript exists, its status decides. It only acts on records, so sessions it didn't start are never touched. |
 | `srv-list` | Recorded workers: name, live/dead/done, status, idle seconds, requester, folder. |
 
 A one-off worker reports once and closes. With `--multi`, which the desk adds when a request says the work takes several exchanges, the worker stays for follow-ups until the requester says the whole task is done.

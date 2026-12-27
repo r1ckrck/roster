@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # srv-reap — close recorded workers that are done, dead or idle > SRV_IDLE_MAX, then clear
-# their records. Run by srv-reap.timer. A busy worker is never closed, however long it has run.
+# their records. Run by srv-reap.timer. Idle is judged by the worker's transcript: no message,
+# tool call or result written for SRV_IDLE_MAX, whatever its status says. One that keeps working stays.
 # Iterates only over records, so sessions srv-spawn didn't start are never touched.
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
@@ -19,11 +20,17 @@ for rec in "$SRV_STATE"/srv-*; do
   elif [ -z "$pid" ] || ! srv_alive "$rec"; then
     reason=dead
   elif [ -f "$SRV_SESSIONS/$pid.json" ]; then
-    read -r status since < <(python3 -I -c '
-import json, sys
+    # The last write to its transcript (and its subagents'), -1 when none is found yet.
+    read -r status since last < <(python3 -I -c '
+import glob, json, os, re, sys
 s = json.load(open(sys.argv[1]))
-print(s.get("status", "?"), int(s.get("statusUpdatedAt", 0)) // 1000)' "$SRV_SESSIONS/$pid.json")
-    if [ "$status" = idle ] && [ $((now - ${since:-$now})) -gt "$SRV_IDLE_MAX" ]; then
+base = os.path.join(sys.argv[2], "projects", re.sub(r"[^A-Za-z0-9]", "-", s.get("cwd", "")), s.get("sessionId", "-"))
+times = [os.path.getmtime(f) for f in [base + ".jsonl", *glob.glob(base + "/**/*.jsonl", recursive=True)] if os.path.isfile(f)]
+print(s.get("status", "?"), int(s.get("statusUpdatedAt", 0)) // 1000, int(max(times)) if times else -1)' "$SRV_SESSIONS/$pid.json" "$SRV_CONFIG_DIR")
+    if [ "${last:--1}" -ge 0 ]; then
+      [ $((now - last)) -gt "$SRV_IDLE_MAX" ] && reason="quiet $((now - last))s ($status)"
+    elif [ "$status" = idle ] && [ $((now - ${since:-$now})) -gt "$SRV_IDLE_MAX" ]; then
+      # No transcript found: the session's own status is all there is.
       reason="idle $((now - ${since:-$now}))s"
     fi
   fi
