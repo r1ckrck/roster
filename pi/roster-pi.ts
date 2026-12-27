@@ -4,14 +4,13 @@
 import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { LOOK_MAX_MS, TWO_LOOK_MS, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
+import { GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, isLockStale, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
 import { END_TIMEOUT_MS, SYNC_TIMEOUT_MS, applySync, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, sendInput, sendText } from "./lib/hall-core.ts";
 import type { HallClient, View } from "./lib/hall-core.ts";
 import type { Card, Message, SendResponse, SyncResponse } from "./lib/hall-types.ts";
 
-export const TICK_MS = 30_000;
-const GUARD_STALE_MS = 30_000;
+export { TICK_MS };
 /** A body longer than this (about 2K tokens) goes to the spill folder, with its first lines and a pointer. */
 export const SPILL_CHARS = 8_000;
 const SPILL_HEAD_LINES = 20;
@@ -130,19 +129,17 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	}
 
 	/**
-	 * roster's rule: a claim whose process runs on this host stands, however old its file (a machine that
-	 * slept), and one whose process ended is stale; with no process to check, stale once this session has
-	 * seen the file go unrefreshed for TWO_LOOK_MS on its own clock.
+	 * roster's own rule, isLockStale. Pi sees no session list or cards, and a /roster free removes the
+	 * claim itself, so those signs are empty here: the claim's process on this host, else two looks.
 	 */
 	function isClaimStale(st: State, path: string, mtimeMs: number): boolean {
 		const lock = parseLock(readText(path));
-		if (lock?.pid && lock.host === myHost) {
-			const alive = env.pidAlive(lock.pid);
-			if (alive !== null) return !alive;
-		}
+		const now = env.now();
 		const seen = st.looks.get(path);
-		if (seen?.mtimeMs !== mtimeMs || env.now() - seen.at > LOOK_MAX_MS) { st.looks.set(path, { mtimeMs, at: env.now() }); return false; }
-		return env.now() - seen.at >= TWO_LOOK_MS;
+		const earlierLook = seen?.mtimeMs === mtimeMs && now - seen.at <= LOOK_MAX_MS ? seen : null;
+		if (!earlierLook) st.looks.set(path, { mtimeMs, at: now });
+		const pidAlive = lock?.pid && lock.host === myHost ? env.pidAlive(lock.pid) : null;
+		return isLockStale(lock, mtimeMs, { liveIds: null, freshCards: new Set(), freedAt: undefined, now, pidAlive, earlierLook });
 	}
 
 	/** A crashed taker's guard: moved aside, removed only if still old; a fresh one moved by mistake is put back. */

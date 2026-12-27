@@ -21,12 +21,21 @@ set -u
 
 die() { echo "roster-hold: $*" >&2; exit 2; }
 
-# Internal: refresh a claim every 30 s while its process runs and the claim is still its own, and free it once
+# roster's claim numbers, in seconds, mirrored from hooks/core.ts (TICK_MS, GUARD_STALE_MS, TWO_LOOK_MS,
+# LOOK_MAX_MS, LIVE_GRACE_MS), their one home; tests/roster-hold.sh fails when these differ.
+tick=30 guard_stale=30 two_look=45 look_max=120 grace=60
+
+# Internal: refresh a claim every tick while its process runs and the claim is still its own, and free it once
 # the process has ended. touch -c never recreates a claim that was freed meanwhile.
 if [ "${1:-}" = __beat ]; then
+  # It runs as long as the command: close what it inherited from its caller (a lock, a pipe), which it
+  # would otherwise keep open, and hold, that long. 255 is bash's own copy of this script.
+  for fd in $(ls /dev/fd 2>/dev/null); do
+    case "$fd" in 0|1|2|255) ;; *[!0-9]*) ;; *) eval "exec $fd>&-" 2>/dev/null ;; esac
+  done
   n=0
   while ps -p "$4" >/dev/null 2>&1 && grep -q "\"$3\"" "$2" 2>/dev/null; do
-    [ $((n % 15)) -eq 0 ] && touch -c "$2"
+    [ $((n % (tick / 2))) -eq 0 ] && touch -c "$2"
     n=$((n + 1)); sleep 2
   done
   grep -q "\"$3\"" "$2" 2>/dev/null && rm -f "$2"
@@ -97,17 +106,29 @@ if [ "$mode" = release ]; then
   exit 0
 fi
 
-# Stale: its process, on this host, has ended (one that runs keeps it, however old the file: a machine that
-# slept); or, with no process to check, this taker has seen the file go unrefreshed for 45 s on its own clock.
+since_s() {
+  local v; v=$(field since); v=${v%%.*}
+  [ -n "$v" ] || return 1
+  date -j -u -f %Y-%m-%dT%H:%M:%S "$v" +%s 2>/dev/null || date -u -d "${v}Z" +%s 2>/dev/null
+}
+
+# roster's rule (isLockStale in hooks/core.ts), with the signs a script can see: an unreadable claim is stale
+# past the grace; one younger than the grace stands; then its process, on this host, decides (one that runs
+# keeps it, however old the file: a machine that slept); with no process to check, this taker must see the
+# file go unrefreshed between two looks two_look to look_max apart on its own clock. A /roster free removes
+# the claim itself, and the session list and cards are Claude Code's, so those signs don't apply here.
 look_m="" look_at=0
 is_stale() {
   [ -e "$path" ] || return 1
+  if [ -z "$(field sessionId)" ]; then [ "$(age_of "$path")" -gt "$grace" ]; return; fi
+  local at; at=$(since_s) || at=0
+  [ $(( $(date +%s) - at )) -lt "$grace" ] && return 1
   local p; p=$(field pid)
   if [ -n "$p" ] && [ "$(field host)" = "$host" ]; then ! alive "$p"; return; fi
   local m; m=$(mtime_of "$path")
-  # Two looks 45 s to 2 min apart: a look from before the machine slept is too old to count.
-  if [ "$m" != "$look_m" ] || [ $(( $(date +%s) - look_at )) -gt 120 ]; then look_m=$m; look_at=$(date +%s); return 1; fi
-  [ $(( $(date +%s) - look_at )) -ge 45 ]
+  # A look from before the machine slept is too old to count.
+  if [ "$m" != "$look_m" ] || [ $(( $(date +%s) - look_at )) -gt "$look_max" ]; then look_m=$m; look_at=$(date +%s); return 1; fi
+  [ $(( $(date +%s) - look_at )) -ge "$two_look" ]
 }
 
 # Takers take turns through "<claim>.taking", the same guard roster and roster-pi use, and remove a claim
@@ -116,8 +137,8 @@ is_stale() {
 take_over() {
   local guard="$path.taking"
   if ! ( set -o noclobber; printf '%s\n' "$$" > "$guard" ) 2>/dev/null; then
-    if [ "$(age_of "$guard")" -gt 30 ] && mv "$guard" "$guard.$$" 2>/dev/null; then
-      [ "$(age_of "$guard.$$")" -le 30 ] && ( set -o noclobber; cat "$guard.$$" > "$guard" ) 2>/dev/null
+    if [ "$(age_of "$guard")" -gt "$guard_stale" ] && mv "$guard" "$guard.$$" 2>/dev/null; then
+      [ "$(age_of "$guard.$$")" -le "$guard_stale" ] && ( set -o noclobber; cat "$guard.$$" > "$guard" ) 2>/dev/null
       rm -f "$guard.$$"
     fi
     return 0

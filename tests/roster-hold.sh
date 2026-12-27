@@ -47,6 +47,29 @@ if [ "$(uname -o 2>/dev/null)" != Msys ]; then
   check "another user's live hold can't be released" '[ $code = 3 ] && [ -e "$D/gpu.json" ]'
 fi
 
+# A claim made a moment ago stands for the grace, even with its process gone: roster's rule.
+sleep 0 & DP=$!; wait $DP
+printf '{"sessionId":"process:%s:%s","name":"new","since":"%s","pid":%s,"host":"%s"}' "$host" "$DP" "$(date -u +%Y-%m-%dT%H:%M:%S).000Z" "$DP" "$host" > "$D/gpu.json"
+"$RH" --dir "$D" gpu -- true 2>/dev/null; code=$?
+check "a claim younger than the grace is not taken, its process gone or not" '[ $code = 3 ]'
+rm -f "$D/gpu.json"
+
+# The heartbeat keeps nothing its caller had open: a lock held through it would block others for the whole command.
+exec 7>"$D/caller.lock"
+"$RH" --dir "$D" gpu -- sleep 4 & P=$!; sleep 1
+exec 7>&-
+beat=$(pgrep -f "roster-hold __beat $D/gpu.json" | head -1)
+check "the heartbeat runs" '[ -n "$beat" ]'
+check "the heartbeat has not kept its caller's open files" '! lsof -p "$beat" 2>/dev/null | grep -q caller.lock'
+wait $P; sleep 3; rm -f "$D/caller.lock"
+
+# Its numbers are hooks/core.ts's, their one home.
+core="$(dirname "$RH")/../hooks/core.ts"
+ms() { sed -n "s/^export const $1 = \([0-9_]*\).*/\1/p" "$core" | tr -d _; }
+nums=$(sed -n 's/^tick=\([0-9]*\) guard_stale=\([0-9]*\) two_look=\([0-9]*\) look_max=\([0-9]*\) grace=\([0-9]*\)$/\1 \2 \3 \4 \5/p' "$RH")
+want="$(( $(ms TICK_MS) / 1000 )) $(( $(ms GUARD_STALE_MS) / 1000 )) $(( $(ms TWO_LOOK_MS) / 1000 )) $(( $(ms LOOK_MAX_MS) / 1000 )) $(( $(ms LIVE_GRACE_MS) / 1000 ))"
+check "its claim numbers are core.ts's ($want)" '[ "$nums" = "$want" ]'
+
 printf '{"sessionId":"old","name":"old session","since":"2026-12-18T10:00:00.000Z"}' > "$D/gpu.json"; backdate 10
 "$RH" --dir "$D" gpu -- true 2>/dev/null; code=$?
 check "a claim with no process is not taken at first look" '[ $code = 3 ]'

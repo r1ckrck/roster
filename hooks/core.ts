@@ -811,6 +811,14 @@ export function parseLock(text: string | undefined): Lock | null {
   }
 }
 
+/**
+ * The one home of the claim numbers. roster and roster-pi use these; bin/roster-hold, in bash, mirrors
+ * them, and tests/roster-hold.sh fails when its copies differ.
+ */
+/** Every holder refreshes its claim file this often (roster and roster-pi on their tick). */
+export const TICK_MS = 30_000
+/** A takeover guard (`<claim>.taking`) left by a taker that crashed is cleared after this long. */
+export const GUARD_STALE_MS = 30_000
 /** How long a taker watches a claim file stay unrefreshed, on its own clock, before it counts as stale. */
 export const TWO_LOOK_MS = 45_000
 /** A first look older than this no longer counts: it may come from before the machine slept. */

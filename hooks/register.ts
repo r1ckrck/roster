@@ -1,7 +1,7 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
   CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
-  WAIT_MAX_MIN, FIRST_CLAIM_MS, LOOK_MAX_MS, addMachineRun, aheadInLine, attributeChanges, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
+  WAIT_MAX_MIN, FIRST_CLAIM_MS, GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, addMachineRun, aheadInLine, attributeChanges, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard, projectFreeText,
   parseConfig, parseDuration, parseFreed, parseGitStatus, parseLock, parseMachineCard, parseMachineRuns, parseRegistryEntry,
@@ -18,7 +18,6 @@ import type {
 
 type $ = EngineInterface
 
-const TICK_MS = 30_000
 /** Past this many uncommitted files, only Edit and Write changes are tracked: one stat per file each tick. */
 const CHANGES_CHECK_MAX = 500
 /** A new folder's files are listed one by one (`--untracked-files=all`) only below this many entries. */
@@ -443,8 +442,6 @@ async function clearGuard($: $, s: State, guard: string): Promise<void> {
   await $.fs.remove(aside).catch(() => {})
 }
 
-/** A takeover guard left by a taker that crashed is cleared after this long. */
-const GUARD_STALE_MS = 30_000
 
 /**
  * Clears a stale claim. Takers take turns through `<claim>.taking`, made by exclusive create (as roster-hold
@@ -1320,7 +1317,7 @@ async function hallTick($: $, s: State): Promise<void> {
 async function tick($: $, s: State): Promise<void> {
   if (S !== s || s.ticking) return
   s.ticking = true
-  // First and on its own: a claim not refreshed for three minutes is taken over by other users.
+  // First and on its own: a claim not refreshed every TICK_MS is taken over by other takers (isLockStale).
   await refreshClaims($, s).catch(() => {})
   try {
     s.config = await readConfig($, s)
