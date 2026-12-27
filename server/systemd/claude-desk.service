@@ -1,20 +1,21 @@
-# System unit: keeps Claude Code's Remote Control server running as the agent user.
-# Its start-up session is the desk. Edit User, WorkingDirectory, the claude path
-# and --name (with ROSTER_NAME, the same name), then install to /etc/systemd/system/claude-desk.service.
+# User unit: keeps Claude Code's Remote Control server running as the agent user. Its start-up session is the desk.
+# Edit WorkingDirectory and --name (with ROSTER_NAME, the same name), then copy to ~/.config/systemd/user/claude-desk.service.
+# Needs `loginctl enable-linger <user>` once, to start at boot. A restart ends the desk's workers: systemctl --user restart claude-desk
 [Unit]
 Description=Claude Code Remote Control (desk)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
-User=agent
 WorkingDirectory=/opt/desk
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # The desk's roster card and hall address, fixed: Claude Code generates and retitles the spawned
 # session's own name. Only the desk takes it; workers and scripts below it keep their own names.
-Environment=ROSTER_NAME=server-desk
-ExecStart=/home/agent/.local/bin/claude remote-control --name server-desk --spawn same-dir --permission-mode auto
-Restart=on-failure
+Environment=ROSTER_NAME=server-desk CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
+ExecStart=%h/.local/bin/claude remote-control --name server-desk --spawn same-dir --permission-mode auto
+# A user unit can't wait for network-online.target: the first start at boot may fail, and is retried.
+Restart=always
 RestartSec=10
+# A worker killed for memory leaves the desk running.
+OOMPolicy=continue
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
