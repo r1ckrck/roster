@@ -62,15 +62,16 @@ export function applySync(view: View, r: SyncResponse): View {
 }
 
 /**
- * How a hall message reaches the agent: a fixed first line naming the sender, its person relative to
- * this session's (the trust rule turns on it) and its harness, then the body indented two spaces, so no
- * body line can pass for a header or the reply line.
+ * How a hall message reaches the agent: a fixed first line naming the sender and its machine, with its
+ * person only when that is not this session's (the trust rule turns on it: hall stamps it from the
+ * sender's token), then the body indented two spaces, so no body line can pass for a header or the reply line.
  */
 export function messageText(m: Message, myPerson: string | null, sendTool = 'mcp__roster__send'): string {
-  const whose = myPerson === null ? '' : m.from.person === myPerson ? " (your user's own agent)" : " (another person's agent)"
+  const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
+  const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
-    `[hall message from ${m.from.address} · person ${m.from.person}${whose} · ${m.from.harness}${kind} · not typed by your user · body indented]`,
+    `[message from ${name} on ${m.from.device}${whose}${kind}]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
     `[reply: ${sendTool} to "${m.from.address}", toSession "${m.from.sessionId}", replyTo "${m.id}"]`,
   ].join('\n')

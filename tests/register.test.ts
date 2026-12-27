@@ -1303,7 +1303,7 @@ test('a hall message reaches a busy agent at its next tool call, labelled, once,
   expect(synced.holds.map((x: { scope: string; resource: string }) => `${x.scope}:${x.resource}`)).toContain('machine:ram')
   const r = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
   const text = (r.context ?? []).join('\n')
-  expect(text).toContain("[hall message from neha/neha-mac/notes/scribe · person neha (another person's agent) · pi · not typed by your user · body indented]\n  Draft is ready.")
+  expect(text).toContain("[message from scribe on neha-mac · neha's agent]\n  Draft is ready.")
   await clock.advance(30_000)
   expect(h.acked).toEqual(['m-1'])
   const again = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })

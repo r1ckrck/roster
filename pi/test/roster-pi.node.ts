@@ -129,7 +129,7 @@ test("a message wakes an idle Pi session, labelled with whose agent sent it, and
 	assert.equal(t.sent.length, 1);
 	assert.equal(t.sent[0]!.deliverAs, "followUp");
 	assert.equal(t.sent[0]!.triggerTurn, true);
-	assert.match(t.sent[0]!.content, /^\[hall message from r1ckrck\/r1ckrck-mbp\/AI-server\/local-AI-plan · person r1ckrck \(another person's agent\) · claude-code · not typed by your user · body indented\]\n {2}Take the render queue\.\n\[reply: hall_send to/);
+	assert.match(t.sent[0]!.content, /^\[message from local-AI-plan on r1ckrck-mbp · r1ckrck's agent\]\n {2}Take the render queue\.\n\[reply: hall_send to/);
 	const card = t.hall.calls.find(c => c.path === "/v1/sync")!.body.card;
 	assert.equal(card.project, "proj");
 	assert.ok(t.hall.acked.includes("m-1"));

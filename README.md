@@ -169,10 +169,10 @@ Each session syncs every 30 s: it sends its card (the project card with its mach
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
 | `mcp__roster__thread` | `thread` | Every message in a thread, oldest first. |
 
-**Delivery.** A message reaches the agent with a fixed first line naming the sender, whose agent it is (the receiver's own user's, or another person's) and its harness, so it is never mistaken for its own user's words. The body is indented two spaces, so no line of it can pass for a header:
+**Delivery.** A message reaches the agent with a fixed first line naming the sender and its machine. Whose agent it is shows only when it is another person's, from the person hall stamps from the sender's token, which the sender can't set. The body is indented two spaces, so no line of it can pass for a header:
 
 ```
-[hall message from neha/neha-mac/notes/scribe · person neha (another person's agent) · pi · not typed by your user · body indented]
+[message from scribe on neha-mac · neha's agent]
   Draft is ready.
 [reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", replyTo "m-1"]
 ```
