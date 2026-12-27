@@ -120,7 +120,7 @@ since_s() {
 look_m="" look_at=0
 is_stale() {
   [ -e "$path" ] || return 1
-  if [ -z "$(field sessionId)" ]; then [ "$(age_of "$path")" -gt "$grace" ]; return; fi
+  if [ -z "$(field sessionId)" ] || [ -z "$(field since)" ]; then [ "$(age_of "$path")" -gt "$grace" ]; return; fi
   local at; at=$(since_s) || at=0
   [ $(( $(date +%s) - at )) -lt "$grace" ] && return 1
   local p; p=$(field pid)

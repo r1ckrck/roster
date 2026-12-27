@@ -60,7 +60,9 @@ exec 7>"$D/caller.lock"
 exec 7>&-
 beat=$(pgrep -f "roster-hold __beat $D/gpu.json" | head -1)
 check "the heartbeat runs" '[ -n "$beat" ]'
-check "the heartbeat has not kept its caller's open files" '! lsof -p "$beat" 2>/dev/null | grep -q caller.lock'
+if command -v lsof >/dev/null; then
+  check "the heartbeat has not kept its caller's open files" '! lsof -p "$beat" 2>/dev/null | grep -q caller.lock'
+else echo "skip the heartbeat's open files: no lsof here"; fi
 wait $P; sleep 3; rm -f "$D/caller.lock"
 
 # Its numbers are hooks/core.ts's, their one home.
