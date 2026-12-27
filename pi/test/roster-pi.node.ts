@@ -110,6 +110,16 @@ test("driven by baton (BATON_TASK), Pi keeps its card and sync but gets no hall 
 	await t.fire("session_shutdown");
 });
 
+test("without a pi token in hall's client file, roster-pi registers no hall tools", async () => {
+	const none = setup({ hall: false });
+	assert.deepEqual([...none.tools.keys()].filter(n => n.startsWith("hall_")), []);
+	const other = setup({ hall: false });
+	mkdirSync(join(other.home, ".config", "hall"), { recursive: true });
+	writeFileSync(join(other.home, ".config", "hall", "client.json"), JSON.stringify({ url: "http://hall.test", tokens: { "claude-code": "tok-cc" } }));
+	assert.deepEqual([...setup({ hall: false, env: { HOME: other.home } }).tools.keys()].filter(n => n.startsWith("hall_")), []);
+	assert.deepEqual([...setup().tools.keys()].filter(n => n.startsWith("hall_")).sort(), ["hall_list", "hall_send", "hall_thread"]);
+});
+
 test("headless, or without a client file, roster-pi makes no call; headless, its tools are off", async () => {
 	for (const o of [{ mode: "print" }, { hall: false }]) {
 		const t = setup(o);

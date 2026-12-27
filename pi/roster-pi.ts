@@ -340,64 +340,69 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	const opt = (t: unknown) => Type.Optional(t);
 	const off = () => text("hall is not set up on this device.");
 
-	pi.registerTool({
-		name: SEND_TOOL,
-		label: "hall send",
-		description: "Message an agent via hall. to: person/device/project/name.",
-		parameters: Type.Object({ to: Type.String(), body: Type.String(), toSession: opt(Type.String()), replyTo: opt(Type.String()), kind: opt(Type.String()) }),
-		async execute(_id, params) {
-			const st = s;
-			if (!st?.hall) return off();
-			const req = sendInput(params, id => st.hall?.threads.get(id));
-			if (typeof req === "string") return text(req);
-			if (!st.hall.synced && !(await sync(st))) return text("hall: not reachable now; nothing was sent.");
-			const id = env.uuid();
-			for (let attempt = 0; ; attempt++) {
-				try {
-					const { status, data } = await call<SendResponse & { error?: string; message?: string }>(st, "POST", "/v1/messages", { id, from: st.sessionId, ...req }, SYNC_TIMEOUT_MS);
-					return text(status === 200 && data ? sendText(data) : errorText(status, data));
-				} catch (err) {
-					if (attempt) return text(`hall: did not answer twice (${String(err)}); the message may or may not have arrived.`);
+	// No pi token in hall's client file (a device without hall): no hall tools at all. Judged once, at load;
+	// a token added later takes a Pi restart.
+	const hasHall = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), "pi") !== null;
+	if (hasHall) {
+		pi.registerTool({
+			name: SEND_TOOL,
+			label: "hall send",
+			description: "Message an agent via hall. to: person/device/project/name.",
+			parameters: Type.Object({ to: Type.String(), body: Type.String(), toSession: opt(Type.String()), replyTo: opt(Type.String()), kind: opt(Type.String()) }),
+			async execute(_id, params) {
+				const st = s;
+				if (!st?.hall) return off();
+				const req = sendInput(params, id => st.hall?.threads.get(id));
+				if (typeof req === "string") return text(req);
+				if (!st.hall.synced && !(await sync(st))) return text("hall: not reachable now; nothing was sent.");
+				const id = env.uuid();
+				for (let attempt = 0; ; attempt++) {
+					try {
+						const { status, data } = await call<SendResponse & { error?: string; message?: string }>(st, "POST", "/v1/messages", { id, from: st.sessionId, ...req }, SYNC_TIMEOUT_MS);
+						return text(status === 200 && data ? sendText(data) : errorText(status, data));
+					} catch (err) {
+						if (attempt) return text(`hall: did not answer twice (${String(err)}); the message may or may not have arrived.`);
+					}
 				}
-			}
-		},
-	});
+			},
+		});
 
-	pi.registerTool({
-		name: "hall_list",
-		label: "hall list",
-		description: "List agents in hall.",
-		parameters: Type.Object({ scope: opt(Type.Union([Type.Literal("mine"), Type.Literal("all")])), project: opt(Type.String()), device: opt(Type.String()), online: opt(Type.Boolean()) }),
-		async execute(_id, params) {
-			const st = s;
-			if (!st?.hall) return off();
-			const q = new URLSearchParams();
-			for (const k of ["scope", "project", "device"]) if (typeof params[k] === "string" && params[k]) q.set(k, params[k]);
-			if (params.online === false) q.set("online", "false");
-			try {
-				const { status, data } = await call<{ cards: Card[] }>(st, "GET", `/v1/cards${q.toString() ? `?${q}` : ""}`, undefined, SYNC_TIMEOUT_MS);
-				return text(status === 200 && data ? renderCards(data.cards, env.now(), st.sessionId) : errorText(status, data as never));
-			} catch (err) {
-				return text(`hall: not reachable (${String(err)}).`);
-			}
-		},
-	});
+		pi.registerTool({
+			name: "hall_list",
+			label: "hall list",
+			description: "List agents in hall.",
+			parameters: Type.Object({ scope: opt(Type.Union([Type.Literal("mine"), Type.Literal("all")])), project: opt(Type.String()), device: opt(Type.String()), online: opt(Type.Boolean()) }),
+			async execute(_id, params) {
+				const st = s;
+				if (!st?.hall) return off();
+				const q = new URLSearchParams();
+				for (const k of ["scope", "project", "device"]) if (typeof params[k] === "string" && params[k]) q.set(k, params[k]);
+				if (params.online === false) q.set("online", "false");
+				try {
+					const { status, data } = await call<{ cards: Card[] }>(st, "GET", `/v1/cards${q.toString() ? `?${q}` : ""}`, undefined, SYNC_TIMEOUT_MS);
+					return text(status === 200 && data ? renderCards(data.cards, env.now(), st.sessionId) : errorText(status, data as never));
+				} catch (err) {
+					return text(`hall: not reachable (${String(err)}).`);
+				}
+			},
+		});
 
-	pi.registerTool({
-		name: "hall_thread",
-		label: "hall thread",
-		description: "Show a hall thread.",
-		parameters: Type.Object({ thread: Type.String() }),
-		async execute(_id, params) {
-			const st = s;
-			if (!st?.hall) return off();
-			try {
-				const { status, data } = await call<{ messages: Message[] }>(st, "GET", `/v1/threads/${encodeURIComponent(String(params.thread ?? ""))}`, undefined, SYNC_TIMEOUT_MS);
-				return text(status === 200 && data ? renderThread(data.messages) : errorText(status, data as never));
-			} catch (err) {
-				return text(`hall: not reachable (${String(err)}).`);
-			}
-		},
-	});
+		pi.registerTool({
+			name: "hall_thread",
+			label: "hall thread",
+			description: "Show a hall thread.",
+			parameters: Type.Object({ thread: Type.String() }),
+			async execute(_id, params) {
+				const st = s;
+				if (!st?.hall) return off();
+				try {
+					const { status, data } = await call<{ messages: Message[] }>(st, "GET", `/v1/threads/${encodeURIComponent(String(params.thread ?? ""))}`, undefined, SYNC_TIMEOUT_MS);
+					return text(status === 200 && data ? renderThread(data.messages) : errorText(status, data as never));
+				} catch (err) {
+					return text(`hall: not reachable (${String(err)}).`);
+				}
+			},
+		});
+	}
 
 }

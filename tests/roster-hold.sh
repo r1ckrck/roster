@@ -58,7 +58,9 @@ rm -f "$D/gpu.json"
 exec 7>"$D/caller.lock"
 "$RH" --dir "$D" gpu -- sleep 4 & P=$!; sleep 1
 exec 7>&-
-beat=$(pgrep -f "roster-hold __beat $D/gpu.json" | head -1)
+# pgrep where there is one; Git Bash has none, and its ps -ef shows the full command line.
+if command -v pgrep >/dev/null; then beat=$(pgrep -f "roster-hold __beat $D/gpu.json" | head -1)
+else beat=$(ps -ef | grep "[_]_beat $D/gpu.json" | awk '{print $2}' | head -1); fi
 check "the heartbeat runs" '[ -n "$beat" ]'
 if command -v lsof >/dev/null; then
   check "the heartbeat has not kept its caller's open files" '! lsof -p "$beat" 2>/dev/null | grep -q caller.lock'
