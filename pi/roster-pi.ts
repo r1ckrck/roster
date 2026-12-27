@@ -347,7 +347,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		pi.registerTool({
 			name: SEND_TOOL,
 			label: "hall send",
-			description: "Message an agent via hall. to: person/device/project/name.",
+			description: "Message an agent via hall. to: person/device/project/name. The receiver's header already names you and your machine: don't sign the body or start it with your name.",
 			parameters: Type.Object({ to: Type.String(), body: Type.String(), toSession: opt(Type.String()), replyTo: opt(Type.String()), kind: opt(Type.String()) }),
 			async execute(_id, params) {
 				const st = s;

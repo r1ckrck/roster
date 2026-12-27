@@ -1135,7 +1135,7 @@ const HALL_TOOLS = [
       type: 'object',
       properties: {
         to: { type: 'string', description: 'The full address, person/device/project/name.' },
-        body: { type: 'string', description: 'The message.' },
+        body: { type: 'string', description: 'The message. Its header already names you and your machine to the receiver: don\'t sign it or start it with your name.' },
         toSession: { type: 'string', description: 'One session there: when several share it, or to reply.' },
         replyTo: { type: 'string', description: 'The id of the message you answer.' },
         kind: { type: 'string', description: 'A label such as "handoff" or "result" ("result" needs toSession).' },
