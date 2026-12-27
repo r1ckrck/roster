@@ -17,7 +17,6 @@ SRV_STATE=${SRV_STATE:-$HOME/.local/state/srv}     # one record file per worker,
 SRV_SOCK=${SRV_SOCK:-srv}                          # tmux -L socket name
 SRV_MAX=${SRV_MAX:-3}                              # max concurrent workers
 SRV_IDLE_MAX=${SRV_IDLE_MAX:-14400}                # reap after 4h idle (seconds)
-SRV_HARD_MAX=${SRV_HARD_MAX:-86400}                # reap after 24h no matter what
 SRV_CLAUDE=${SRV_CLAUDE:-$(command -v claude || echo "$HOME/.local/bin/claude")}
 SRV_TMUX=${SRV_TMUX:-$(command -v tmux || echo /usr/bin/tmux)}
 SRV_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}

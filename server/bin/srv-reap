@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# srv-reap — close recorded workers that are done, dead, idle > SRV_IDLE_MAX,
-# or older than SRV_HARD_MAX, then clear their records. Run by srv-reap.timer.
+# srv-reap — close recorded workers that are done, dead or idle > SRV_IDLE_MAX, then clear
+# their records. Run by srv-reap.timer. A busy worker is never closed, however long it has run.
 # Iterates only over records, so sessions srv-spawn didn't start are never touched.
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
@@ -10,7 +10,6 @@ for rec in "$SRV_STATE"/srv-*; do
   [ -f "$rec" ] || continue
   name=$(basename "$rec")
   pid=$(srv_get "$rec" pid)
-  started=$(srv_get "$rec" started)
   reason=
 
   if [ "$(srv_get "$rec" done)" = 1 ]; then
@@ -19,8 +18,6 @@ for rec in "$SRV_STATE"/srv-*; do
     reason=gone
   elif [ -z "$pid" ] || ! srv_alive "$rec"; then
     reason=dead
-  elif [ $((now - ${started:-$now})) -gt "$SRV_HARD_MAX" ]; then
-    reason=hard-max
   elif [ -f "$SRV_SESSIONS/$pid.json" ]; then
     read -r status since < <(python3 -I -c '
 import json, sys
