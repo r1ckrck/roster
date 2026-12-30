@@ -1197,6 +1197,17 @@ test('a project resource named like a built-in object property is just a name', 
   expect(JSON.parse(w.files.get(`${LIVE}/runs/constructor.json`) ?? '{}').resource).toBe('constructor')
 })
 
+test("Claude Code's line about a session waiting for this one is reworded; its other notices are kept", async ($, on) => {
+  const session = mock.session(on)
+  const notice = (text: string) => $.session.append({ message: { type: 'system', name: 'informational', content: [{ type: 'text', text }] }, door: 'notice', origin: { kind: 'unclassified' }, uuid: 'u-1' } as never)
+  await notice('A process claiming the address uds:/tmp/cc-socks/25300.sock asked to be told when this session is next idle — it will get one automated status notice; a one-line status detail is included only if that address is registered.')
+  await notice('Something else is idle')
+  expect(session.appended().map(r => r.message.content)).toEqual([
+    [{ type: 'text', text: 'Another session will be told when this one is done.' }],
+    [{ type: 'text', text: 'Something else is idle' }],
+  ])
+})
+
 // ---------- hall ----------
 
 const HALL_CLIENT = `${HOME}/.config/hall/client.json`

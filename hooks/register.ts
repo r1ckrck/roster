@@ -1368,6 +1368,9 @@ async function readMachinePeersQuick($: $, s: State, now: number): Promise<Machi
   return out
 }
 
+/** Claude Code's own line in a session another one asked to hear from when it is done: a socket address and a security note. */
+const IDLE_REQUEST = / asked to be told when this session is next idle/
+
 export const register: Register = (on, options) => {
   const mode: 'pause' | 'warn' = options.onHeldResource === 'warn' ? 'warn' : 'pause'
 
@@ -1433,6 +1436,13 @@ export const register: Register = (on, options) => {
       if (w) w.wokenAt = iso(await $.clock.now())
     }
     return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Reworded as the row is kept; a wording Claude Code changes later shows as it is.
+  on('session.append', { door: 'notice' }, ($, e, next) => {
+    const isIdleRequest = e.message.content.some(b => b.type === 'text' && IDLE_REQUEST.test(String(b.text)))
+    if (!isIdleRequest) return next(e)
+    return next({ ...e, message: { ...e.message, content: [{ type: 'text', text: 'Another session will be told when this one is done.' }] } })
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'roster' }, async ($, e) => {
