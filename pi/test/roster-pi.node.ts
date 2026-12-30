@@ -67,6 +67,8 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 				return reply(200, { cursor: "c", snapshot: true, now: "", cards: [me], gone: [], messages: hall.inbox });
 			}
 			if (path === "/v1/end") return reply(200, { ok: true });
+			if (path === "/v1/messages") return reply(200, { id: body.id, state: "delivered", to: body.to, toSession: null });
+			if (path === "/v1/messages/m-old") return reply(200, message("m-old", "Earlier."));
 			return reply(404, { error: "not_found", message: path });
 		}) as typeof fetch,
 	};
@@ -139,12 +141,31 @@ test("a message wakes an idle Pi session, labelled with whose agent sent it, and
 	assert.equal(t.sent.length, 1);
 	assert.equal(t.sent[0]!.deliverAs, "followUp");
 	assert.equal(t.sent[0]!.triggerTurn, true);
-	assert.match(t.sent[0]!.content, /^\[message from local-AI-plan on r1ckrck-mbp · r1ckrck's agent\]\n {2}Take the render queue\.\n\[reply: hall_send to/);
+	assert.match(t.sent[0]!.content, /^\[message from local-AI-plan on r1ckrck-mbp · r1ckrck's agent\]\n {2}Take the render queue\.\n\[to reply: message m-1\]$/);
 	const card = t.hall.calls.find(c => c.path === "/v1/sync")!.body.card;
 	assert.equal(card.project, "proj");
 	assert.ok(t.hall.acked.includes("m-1"));
 	await t.fire("session_shutdown");
 	assert.deepEqual(t.hall.calls.at(-1), { path: "/v1/end", body: { sessionId: "p-1" } });
+});
+
+test("a reply needs only the message id and a body; after a restart hall is asked who sent it", async () => {
+	const t = setup();
+	t.hall.inbox.push({ ...message("m-1", "Take the render queue."), thread: "t-1" });
+	await t.fire("session_start");
+	await t.settle();
+	const send = (params: unknown) => t.tools.get("hall_send")!.execute("c", params);
+	const reply = { to: "r1ckrck/r1ckrck-mbp/AI-server/local-AI-plan", toSession: "c-7", fallThrough: true };
+	await send({ replyTo: "m-1", body: "On it." });
+	await send({ replyTo: "m-old", body: "Done." });
+	const sends = t.hall.calls.filter(c => c.path === "/v1/messages").map(c => c.body);
+	assert.partialDeepStrictEqual(sends[0], { ...reply, replyTo: "m-1", thread: "t-1", body: "On it." });
+	assert.partialDeepStrictEqual(sends[1], { ...reply, replyTo: "m-old", thread: "m-old", body: "Done." });
+	assert.equal(t.hall.calls.some(c => c.path === "/v1/messages/m-1"), false);
+	const r = await send({ replyTo: "m-gone", body: "Hello?" });
+	assert.match(r.content[0].text, /^hall: nothing was sent: message m-gone is not known\. Give to as well/);
+	assert.equal(t.hall.calls.filter(c => c.path === "/v1/messages").length, 2);
+	await t.fire("session_shutdown");
 });
 
 test("a busy session gets its messages when its run settles, and a long body goes to the spill folder", async () => {

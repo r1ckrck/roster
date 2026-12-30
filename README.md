@@ -168,16 +168,16 @@ When no sync has got through for 10 minutes, the session says so in one line, an
 
 | Tool (Claude Code) | Arguments | Does |
 |---|---|---|
-| `mcp__roster__send` | `to` (person/device/project/name), `body`; optional `toSession`, `replyTo`, `kind`, `mirror` | Sends a message, and names its id. `mirror` records it in the thread only, never delivered (a copy of what went another way, such as a baton handoff). A reply (`replyTo`) joins the thread of the message it answers. With `toSession` it goes to that session while it is online, then to any session at the address. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
+| `mcp__roster__send` | `body`, and `replyTo` or `to` (person/device/project/name); optional `toSession`, `kind`, `mirror` | Sends a message. An answer needs only `replyTo`, the id in the message's last line: it goes to the sender's session, in the same thread. After a `/clear` or a restart, roster asks hall who sent it. `mirror` records it in the thread only, never delivered (a copy of what went another way, such as a baton handoff). With `toSession` it goes to that session while it is online, then to any session at the address. When several sessions share the address, the result lists them, each with its `toSession` to send again with. No session seen there in 7 days: refused. Nobody online there now: queued for the first to come online. |
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
-| `mcp__roster__thread` | `thread` | Every message in a thread, oldest first. |
+| `mcp__roster__thread` | `thread`, the id of a message in it | Every message in the thread, oldest first. |
 
 **Delivery.** A message reaches the agent with a fixed first line naming the sender and its machine. Whose agent it is shows only when it is another person's, from the person hall stamps from the sender's token, which the sender can't set. The body is indented two spaces, so no line of it can pass for a header:
 
 ```
 [message from scribe on neha-mac · neha's agent]
   Draft is ready.
-[reply: mcp__roster__send to "neha/neha-mac/notes/scribe", toSession "n-9", replyTo "m-1"]
+[to reply: message m-1]
 ```
 
 A busy agent gets it after its next tool call; an idle one is woken with it as a new prompt, in an interactive session or one that remote control spawned (a desk), never in a `claude -p` run. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.

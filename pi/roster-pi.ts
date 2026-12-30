@@ -6,8 +6,8 @@ import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, isLockStale, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
-import { END_TIMEOUT_MS, SYNC_TIMEOUT_MS, applySync, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, sendInput, sendText } from "./lib/hall-core.ts";
-import type { HallClient, View } from "./lib/hall-core.ts";
+import { END_TIMEOUT_MS, SYNC_TIMEOUT_MS, applySync, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
+import type { HallClient, Route, View } from "./lib/hall-core.ts";
 import type { Card, Message, SendResponse, SyncResponse } from "./lib/hall-types.ts";
 
 export { TICK_MS };
@@ -67,7 +67,7 @@ type State = {
 	looks: Map<string, { mtimeMs: number; at: number }>;
 	/** Driven by baton (BATON_TASK): no hall tools, no message turns. */
 	isDriven: boolean;
-	hall: { client: HallClient; cursor: string | null; view: View; threads: Map<string, string>; inbox: Message[]; shown: Set<string>; ack: string[]; person: string | null; synced: boolean; inflight: Promise<boolean> | null } | null;
+	hall: { client: HallClient; cursor: string | null; view: View; routes: Map<string, Route>; inbox: Message[]; shown: Set<string>; ack: string[]; person: string | null; synced: boolean; inflight: Promise<boolean> | null } | null;
 	timer: ReturnType<typeof setInterval> | null;
 };
 
@@ -207,7 +207,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 				h.view = applySync(h.view, data);
 				h.person = h.view.get(st.sessionId)?.person ?? h.person;
 				for (const m of data.messages) {
-					h.threads.set(m.id, m.thread);
+					h.routes.set(m.id, routeOf(m, x => x === st.sessionId));
 					if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id); }
 					else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m);
 				}
@@ -249,7 +249,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		if (!h?.inbox.length || !st.ctx.isIdle() || st.isDriven) return;
 		const ms = h.inbox.splice(0);
 		pi.sendMessage(
-			{ customType: "hall", content: messagesText(ms.map(m => spill(st, m)), h.person, SEND_TOOL), display: true },
+			{ customType: "hall", content: messagesText(ms.map(m => spill(st, m)), h.person), display: true },
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
 		for (const m of ms) { h.shown.add(m.id); h.ack.push(m.id); }
@@ -286,7 +286,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			ctx, sessionId, root, config, lockDir, claims: new Map(), looks: new Map(), timer: null,
 			name: pi.getSessionName?.() ?? ctx.sessionManager.getSessionName?.() ?? `${basename(root)}-${sessionId.slice(0, 4)}`,
 			startedAt: iso(env.now()),
-			hall: client ? { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null } : null,
+			hall: client ? { client, cursor: null, view: new Map(), routes: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null } : null,
 		};
 		s = st;
 		st.timer = setInterval(() => { void tick(st); }, TICK_MS);
@@ -347,12 +347,22 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		pi.registerTool({
 			name: SEND_TOOL,
 			label: "hall send",
-			description: "Message an agent via hall. to: person/device/project/name. The receiver's header already names you and your machine: don't sign the body or start it with your name.",
-			parameters: Type.Object({ to: Type.String(), body: Type.String(), toSession: opt(Type.String()), replyTo: opt(Type.String()), kind: opt(Type.String()) }),
+			description: "Message an agent via hall. To answer a message: replyTo (the id in its last line) and body. Else to: person/device/project/name. The receiver's header already names you and your machine: don't sign the body or start it with your name.",
+			parameters: Type.Object({ body: Type.String(), to: opt(Type.String()), toSession: opt(Type.String()), replyTo: opt(Type.String()), kind: opt(Type.String()) }),
 			async execute(_id, params) {
 				const st = s;
 				if (!st?.hall) return off();
-				const req = sendInput(params, id => st.hall?.threads.get(id));
+				// Not handed to this session (a restart since): hall still knows who sent it.
+				const unknown = unknownReply(params, st.hall.routes);
+				if (unknown) {
+					try {
+						const { status, data } = await call<Message>(st, "GET", `/v1/messages/${encodeURIComponent(unknown)}`, undefined, SYNC_TIMEOUT_MS);
+						if (status === 200 && data) st.hall.routes.set(unknown, routeOf(data, x => x === st.sessionId));
+					} catch {
+						return text("hall: nothing was sent: hall did not answer.");
+					}
+				}
+				const req = sendInput(params, st.hall.routes);
 				if (typeof req === "string") return text(req);
 				if (!st.hall.synced && !(await sync(st))) return text("hall: not reachable now; nothing was sent.");
 				const id = env.uuid();
@@ -390,13 +400,14 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		pi.registerTool({
 			name: "hall_thread",
 			label: "hall thread",
-			description: "Show a hall thread.",
+			description: "Show the hall thread of a message id.",
 			parameters: Type.Object({ thread: Type.String() }),
 			async execute(_id, params) {
 				const st = s;
 				if (!st?.hall) return off();
+				const id = String(params.thread ?? "").trim();
 				try {
-					const { status, data } = await call<{ messages: Message[] }>(st, "GET", `/v1/threads/${encodeURIComponent(String(params.thread ?? ""))}`, undefined, SYNC_TIMEOUT_MS);
+					const { status, data } = await call<{ messages: Message[] }>(st, "GET", `/v1/threads/${encodeURIComponent(st.hall.routes.get(id)?.thread ?? id)}`, undefined, SYNC_TIMEOUT_MS);
 					return text(status === 200 && data ? renderThread(data.messages) : errorText(status, data as never));
 				} catch (err) {
 					return text(`hall: not reachable (${String(err)}).`);

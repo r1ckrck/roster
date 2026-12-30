@@ -1400,6 +1400,35 @@ test('a mirrored brief and its result go to hall as mirrors, the result in the b
   expect(sends[1].thread).toBe(briefId)
 })
 
+test('a reply needs only the message id and a body; one this session was not handed is looked up in hall', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  const h = fakeHall(on)
+  h.answer = (path, body) => path === '/v1/messages' ? { status: 200, body: { id: body.id, state: 'delivered', to: body.to, toSession: body.toSession ?? null } }
+    : path === '/v1/messages/m-old' ? { status: 200, body: { ...hallMessage('m-old', 'Earlier.'), thread: 't-old' } }
+    : undefined
+  h.inbox.push({ ...hallMessage('m-5', 'Draft is ready.'), thread: 't-5' })
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  await clock.advance(30_000)
+  const send = async (input: Record<string, unknown>) => String((await $.tool.call({ tool: 'mcp__roster__send', ...input } as never)).result)
+  const sends = () => h.calls.filter(c => c.path === '/v1/messages').map(c => c.body)
+  const scribe = { to: 'neha/neha-mac/notes/scribe', toSession: 'n-9', fallThrough: true }
+  expect(await send({ replyTo: 'm-5', body: 'Thanks.' })).toBe('Sent to scribe on neha-mac.')
+  expect(sends()[0]).toEqual(expect.objectContaining({ ...scribe, replyTo: 'm-5', thread: 't-5', body: 'Thanks.' }))
+  expect(await send({ replyTo: 'm-old', body: 'Late.' })).toBe('Sent to scribe on neha-mac.')
+  expect(sends()[1]).toEqual(expect.objectContaining({ ...scribe, replyTo: 'm-old', thread: 't-old' }))
+  // Copied in full, as an older roster's reply line asks: taken as given, with no lookup.
+  await send({ to: 'neha/neha-mac/notes/other', toSession: 'n-1', replyTo: 'm-x', body: 'Hi.' })
+  expect(sends()[2]).toEqual(expect.objectContaining({ to: 'neha/neha-mac/notes/other', toSession: 'n-1', replyTo: 'm-x' }))
+  expect(h.calls.filter(c => c.path.startsWith('/v1/messages/')).map(c => c.path)).toEqual(['/v1/messages/m-old'])
+  // hall doesn't know it either: one line on what to give, nothing sent.
+  expect(await send({ replyTo: 'm-gone', body: 'Hello?' })).toContain('message m-gone is not known. Give to as well')
+  h.answer = () => { throw new Error('drop') }
+  expect(await send({ replyTo: 'm-gone', body: 'Hello?' })).toBe('hall: nothing was sent: hall did not answer.')
+  expect(sends().length).toBe(3)
+  expect(w.logs).toEqual([])
+})
+
 test('a mirror is refused while hall is an older api, which would deliver it', async ($, on) => {
   mock.clock(on, { now: T0 })
   world(on, machineFiles({ [HALL_CLIENT]: hallClient }))

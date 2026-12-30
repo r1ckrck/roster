@@ -1132,18 +1132,18 @@ const TOOLS = [
 const HALL_TOOLS = [
   {
     name: 'send',
-    description: 'Messages an agent through hall: on another device, in another folder, a Pi agent, or another person\'s agent. Addresses are person/device/project/name (list shows them). Replies arrive as hall messages.',
+    description: 'Messages an agent through hall: on another device, in another folder, a Pi agent, or another person\'s agent. To answer a message, give only replyTo (the id in its last line) and body. Otherwise give to, person/device/project/name (list shows them). Replies arrive as hall messages.',
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: 'The full address, person/device/project/name.' },
+        to: { type: 'string', description: 'The full address, person/device/project/name. Not needed with replyTo.' },
         body: { type: 'string', description: 'The message. Its header already names you and your machine to the receiver: don\'t sign it or start it with your name.' },
-        toSession: { type: 'string', description: 'One session there: when several share it, or to reply.' },
-        replyTo: { type: 'string', description: 'The id of the message you answer.' },
+        toSession: { type: 'string', description: 'One session there, when several share the address.' },
+        replyTo: { type: 'string', description: 'The id of the message you answer: the answer goes to its sender.' },
         kind: { type: 'string', description: 'A label such as "handoff" or "result" ("result" needs toSession).' },
         mirror: { type: 'boolean', description: 'Record it in the thread only, never delivered (a copy of what went another way).' },
       },
-      required: ['to', 'body'],
+      required: ['body'],
     },
   },
   {
@@ -1161,8 +1161,8 @@ const HALL_TOOLS = [
   },
   {
     name: 'thread',
-    description: 'Shows every message in a hall thread, oldest first.',
-    inputSchema: { type: 'object', properties: { thread: { type: 'string', description: 'The id of the thread\'s first message.' } }, required: ['thread'] },
+    description: 'Shows every message in the hall thread a message belongs to, oldest first.',
+    inputSchema: { type: 'object', properties: { thread: { type: 'string', description: 'The id of a message in it.' } }, required: ['thread'] },
   },
 ]
 

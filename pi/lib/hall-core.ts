@@ -65,19 +65,37 @@ export function applySync(view: View, r: SyncResponse): View {
  * How a hall message reaches the agent: a fixed first line naming the sender and its machine, with its
  * person only when that is not this session's (the trust rule turns on it: hall stamps it from the
  * sender's token), then the body indented two spaces, so no body line can pass for a header or the reply line.
+ * The reply line names the message alone: the send tool knows who sent it (`Route`).
  */
-export function messageText(m: Message, myPerson: string | null, sendTool = 'mcp__roster__send'): string {
+export function messageText(m: Message, myPerson: string | null): string {
   const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
   const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
     `[message from ${name} on ${m.from.device}${whose}${kind}]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
-    `[reply: ${sendTool} to "${m.from.address}", toSession "${m.from.sessionId}", replyTo "${m.id}"]`,
+    `[to reply: message ${m.id}]`,
   ].join('\n')
 }
 
-export const messagesText = (ms: readonly Message[], myPerson: string | null, sendTool?: string) => ms.map(m => messageText(m, myPerson, sendTool)).join('\n\n')
+export const messagesText = (ms: readonly Message[], myPerson: string | null) => ms.map(m => messageText(m, myPerson)).join('\n\n')
+
+/** Where an answer to a message goes: its thread, and the other side's address and session. */
+export type Route = { thread: string; to: string; toSession: string | null }
+
+/** An answer goes to the sender; one to a message this session sent goes where that went. */
+export function routeOf(m: Message, isMine: (sessionId: string) => boolean): Route {
+  return isMine(m.from.sessionId)
+    ? { thread: m.thread, to: m.to, toSession: m.toSession }
+    : { thread: m.thread, to: m.from.address, toSession: m.from.sessionId }
+}
+
+/** The message id whose route a send needs from hall: a reply that names no address, to a message not known here. */
+export function unknownReply(input: Record<string, unknown>, routes: ReadonlyMap<string, Route>): string | null {
+  const id = typeof input.replyTo === 'string' ? input.replyTo.trim() : ''
+  const hasAddress = typeof input.to === 'string' && input.to.trim() !== ''
+  return id && !hasAddress && !routes.has(id) ? id : null
+}
 
 const ago = (iso: string | undefined, now: number) => {
   const s = Math.max(0, Math.round((now - (Date.parse(iso ?? '') || now)) / 1000))
@@ -109,11 +127,11 @@ export function renderThread(ms: readonly Message[]): string {
 }
 
 export function sendText(r: SendResponse): string {
-  const id = ` Message id ${r.id}.`
-  if (r.state === 'mirrored') return `hall: recorded in the thread for ${r.to}; shown there, never delivered.${id}`
-  return r.state === 'delivered'
-    ? `hall: sent to ${r.to}${r.toSession ? ` (session ${r.toSession})` : ''}; it is shown at the session's next sync, within 30s.${id}`
-    : `hall: queued for ${r.to}: nobody is online there; the first session there to come online gets it.${id}`
+  // baton reads the id at the end of a mirror's result.
+  if (r.state === 'mirrored') return `hall: recorded in the thread for ${r.to}; shown there, never delivered. Message id ${r.id}.`
+  const [, device, ...rest] = r.to.split('/')
+  const who = `${rest.at(-1)} on ${device}`
+  return r.state === 'delivered' ? `Sent to ${who}.` : `${who} is offline and gets the message once back online.`
 }
 
 /** What a refused call tells the agent: several sessions at an address, no such address, or the reason. */
@@ -128,23 +146,26 @@ export function errorText(status: number, body: { error?: string; message?: stri
 
 /**
  * A send's input, checked: the address and body within hall's limits. A reply joins the thread of the
- * message it answers (`threadOf`, from the messages this session was shown); naming a session means
- * that session while it is online, then any session at the address (fallThrough).
+ * message it answers, and goes to that message's `Route` unless the input names an address; naming a
+ * session means that session while it is online, then any session at the address (fallThrough).
  */
-export function sendInput(input: Record<string, unknown>, threadOf: (id: string) => string | undefined = () => undefined): { to: string; body: string; toSession?: string; replyTo?: string; thread?: string; kind?: string; fallThrough?: boolean; mirror?: boolean } | string {
+export function sendInput(input: Record<string, unknown>, routes: ReadonlyMap<string, Route> = new Map()): { to: string; body: string; toSession?: string; replyTo?: string; thread?: string; kind?: string; fallThrough?: boolean; mirror?: boolean } | string {
   const str = (k: string) => (typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined)
-  const to = str('to')
+  const replyTo = str('replyTo')
+  const route = replyTo ? routes.get(replyTo) : undefined
+  const to = str('to') ?? route?.to
+  const toSession = str('toSession') ?? (str('to') ? undefined : route?.toSession ?? undefined)
   const body = typeof input.body === 'string' ? input.body : ''
+  if (!to && replyTo) return `hall: nothing was sent: message ${replyTo} is not known. Give to as well, the full address (the list tool shows them).`
   if (!to || to.split('/').length !== 4) return 'hall: give to as a full address, person/device/project/name (the list tool shows them).'
   if (!body.trim()) return 'hall: give a body.'
   if (new TextEncoder().encode(body).length > MAX_BODY) return `hall: the body is over ${MAX_BODY / 1024} KiB.`
   if (input.mirror !== undefined && typeof input.mirror !== 'boolean') return 'hall: mirror is true or false; nothing was sent.'
-  const replyTo = str('replyTo')
   // A reply joins the thread of the message it answers; one unknown here started its own thread.
-  const thread = replyTo ? threadOf(replyTo) ?? replyTo : undefined
+  const thread = replyTo ? route?.thread ?? replyTo : undefined
   return {
     to, body,
-    ...(str('toSession') ? { toSession: str('toSession'), fallThrough: true } : {}),
+    ...(toSession ? { toSession, fallThrough: true } : {}),
     ...(replyTo ? { replyTo } : {}),
     ...(thread ? { thread } : {}),
     ...(str('kind') ? { kind: str('kind') } : {}),

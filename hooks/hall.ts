@@ -1,10 +1,10 @@
 // hall: the shared directory and messages on homelab. The calls; register.ts decides when.
 import type { EngineInterface } from 'claude-code'
 import {
-  END_TIMEOUT_MS, HALL_API, SYNC_TIMEOUT_MS, applySync, errorText, parseClient, renderCards, renderThread, sendInput, sendText,
+  END_TIMEOUT_MS, HALL_API, SYNC_TIMEOUT_MS, applySync, errorText, parseClient, renderCards, renderThread, routeOf, sendInput, sendText, unknownReply,
 } from './hall-core.ts'
 import { age } from './core.ts'
-import type { HallClient, View } from './hall-core.ts'
+import type { HallClient, Route, View } from './hall-core.ts'
 import type { Card, Health, Message, SendResponse, SyncResponse } from './hall-types.ts'
 
 type $ = EngineInterface
@@ -15,8 +15,8 @@ export type Hall = {
   view: View
   /** Returned by hall and not yet shown to the agent, oldest first. */
   inbox: Message[]
-  /** The thread of each message this session was handed, so a reply joins it. */
-  threads: Map<string, string>
+  /** Where an answer goes, by the id of each message this session was handed, read or sent. */
+  routes: Map<string, Route>
   /** Ids shown to the agent: acked at the next sync, and never shown twice. */
   shown: Set<string>
   ack: string[]
@@ -45,7 +45,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null, api: null }
+  return { client, cursor: null, view: new Map(), routes: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null, api: null }
 }
 
 /** The technical detail behind a plain line: the debug log alone, never the screen. */
@@ -130,7 +130,7 @@ async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
     h.address = own?.address ?? h.address
     h.person = own?.person ?? h.person
     for (const m of data.messages) {
-      h.threads.set(m.id, m.thread)
+      h.routes.set(m.id, routeOf(m, id => h.synced.has(id)))
       // Shown already, yet back: hall missed the ack (sent under an id before a /clear). Ack it again.
       if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id) }
       else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m)
@@ -174,7 +174,18 @@ export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = E
 const takesMirrors = (api: string | null) => api !== null && api !== '9982b474bb57'
 
 export async function send($: $, h: Hall, from: string, input: Record<string, unknown>, newId: string, card: Card): Promise<string> {
-  const req = sendInput(input, id => h.threads.get(id))
+  // Not handed to this session (a /clear or a restart since): hall still knows who sent it.
+  const unknown = unknownReply(input, h.routes)
+  if (unknown) {
+    try {
+      const { status, data } = await call<Message>($, h, 'GET', `/v1/messages/${encodeURIComponent(unknown)}`, undefined, SYNC_TIMEOUT_MS)
+      if (status === 200 && data) h.routes.set(unknown, routeOf(data, id => id === from || h.synced.has(id)))
+    } catch (err) {
+      detail($, `hall lookup failed: ${String(err)}`)
+      return 'hall: nothing was sent: hall did not answer.'
+    }
+  }
+  const req = sendInput(input, h.routes)
   if (typeof req === 'string') return req
   // An older hall ignores the flag and delivers the copy: a mirror goes only to the api it was built for.
   // Checked again while it is unknown or old: hall may have been upgraded since.
@@ -188,8 +199,8 @@ export async function send($: $, h: Hall, from: string, input: Record<string, un
         $, h, 'POST', '/v1/messages', { id: newId, from, ...req }, SYNC_TIMEOUT_MS,
       )
       if (status !== 200 || !data) return errorText(status, data)
-      // A later reply to this message (replyTo its id) joins its thread.
-      h.threads.set(data.id, req.thread ?? data.id)
+      // A later message to the same place (replyTo its id) joins its thread.
+      h.routes.set(data.id, { thread: req.thread ?? data.id, to: data.to, toSession: data.toSession })
       return sendText(data)
     } catch (err) {
       detail($, `hall send failed: ${String(err)}`)
@@ -214,12 +225,12 @@ export async function list($: $, h: Hall, input: Record<string, unknown>, mine: 
 
 export async function thread($: $, h: Hall, input: Record<string, unknown>): Promise<string> {
   const id = typeof input.thread === 'string' ? input.thread.trim() : ''
-  if (!id) return 'hall: give the thread, the id of its first message.'
+  if (!id) return 'hall: give the id of a message in the thread.'
   try {
-    const { status, data } = await call<{ messages: Message[] }>($, h, 'GET', `/v1/threads/${encodeURIComponent(id)}`, undefined, SYNC_TIMEOUT_MS)
+    const { status, data } = await call<{ messages: Message[] }>($, h, 'GET', `/v1/threads/${encodeURIComponent(h.routes.get(id)?.thread ?? id)}`, undefined, SYNC_TIMEOUT_MS)
     if (status !== 200 || !data) return errorText(status, data as never)
-    // A reply to any message read here joins its thread.
-    for (const m of data.messages) h.threads.set(m.id, m.thread)
+    // A reply to any message read here reaches its sender, in its thread.
+    for (const m of data.messages) h.routes.set(m.id, routeOf(m, x => h.synced.has(x)))
     return renderThread(data.messages)
   } catch (err) {
     detail($, `hall call failed: ${String(err)}`)
