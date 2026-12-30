@@ -371,7 +371,9 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		if (st.hall) void listen(st);
 	});
 
-	pi.on("agent_settled", async () => { if (s) deliver(s); });
+	// Closing Pi aborts its run before session_shutdown: a message handed over then would hold the close for its answer.
+	// Esc looks the same, so after any abort a waiting message is left to the next tick.
+	pi.on("agent_settled", async (event: { aborted: boolean }) => { if (s && !event.aborted) deliver(s); });
 
 	pi.on("tool_call", async (event, ctx) => {
 		const st = s;

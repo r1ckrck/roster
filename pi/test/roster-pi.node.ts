@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import { createRosterPi } from "../roster-pi.ts";
 import type { Ctx, Env, Pi } from "../roster-pi.ts";
 
@@ -262,6 +262,45 @@ test("a reply needs only the message id and a body; after a restart hall is aske
 	assert.match(r.content[0].text, /^hall: nothing was sent: message m-gone is not known\. Give to as well/);
 	assert.equal(t.hall.calls.filter(c => c.path === "/v1/messages").length, 2);
 	await t.fire("session_shutdown");
+});
+
+/** A Pi whose run is aborted while hall message m-1 waits. */
+async function abortedWithMessage() {
+	const t = setup();
+	t.setIdle(false);
+	t.hall.inbox.push(message("m-1", "Take the render queue."));
+	await t.fire("session_start");
+	await t.settle();
+	t.setIdle(true);
+	await t.fire("agent_settled", { aborted: true });
+	await t.settle();
+	assert.deepEqual([t.sent, t.hall.acked], [[], []]);
+	return t;
+}
+
+test("Pi closed during a run: a waiting message starts no turn and stays at hall, unacked", async () => {
+	const t = await abortedWithMessage();
+	await t.fire("session_shutdown");
+	await t.settle();
+	assert.deepEqual([t.sent, t.hall.acked, t.hall.inbox.map(m => m.id)], [[], [], ["m-1"]]);
+	assert.equal(t.hall.calls.at(-1)!.path, "/v1/end");
+});
+
+test("Esc during a run: a waiting message comes at the next tick, once", async () => {
+	mock.timers.enable({ apis: ["setInterval"] });
+	try {
+		const t = await abortedWithMessage();
+		mock.timers.tick(30_000);
+		await t.settle();
+		assert.equal(t.sent.length, 1);
+		assert.deepEqual(t.hall.acked, ["m-1"]);
+		mock.timers.tick(30_000);
+		await t.settle();
+		assert.equal(t.sent.length, 1);
+		await t.fire("session_shutdown");
+	} finally {
+		mock.timers.reset();
+	}
 });
 
 test("a busy session gets its messages when its run settles, and a long body goes to the spill folder", async () => {
