@@ -1647,6 +1647,44 @@ test('closing the session ends it at hall, and nothing asks again', async ($, on
   expect(h.calls.length).toBe(before)
 })
 
+test('/clear, then /resume of the first session, then exit: roster stays on, and each session left is ended at hall', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
+  const w = world(on, machineFiles(idleSession))
+  const h = fakeHall(on)
+  const ended = () => h.calls.filter(c => c.path === '/v1/end').map(c => c.body.sessionId)
+  const go = async (reason: string, from: string, to: string) => {
+    await $.session.end({ reason, sessionId: from, resume: { sessionId: from } } as never)
+    w.id = to
+    await clock.advance(30_000)
+    await clock.advance(30_000)
+  }
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  await clock.advance(1)
+  await go('clear', 'me-1', 'me-2')
+  expect(ended()).toEqual(['me-1'])
+  await go('resume', 'me-2', 'me-1')
+  expect(ended()).toEqual(['me-1', 'me-2'])
+  expect(w.files.has(`${LIVE}/me-1.json`)).toBe(true)
+  expect(polls(h).at(-1)!.body.card.sessionId).toBe('me-1')
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'me-1', resume: { sessionId: 'me-1' } } as never)
+  expect(ended()).toEqual(['me-1', 'me-2', 'me-1'])
+})
+
+test('an unchanged card is written every 90 s, a changed one at once', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles())
+  const writes = () => w.writes.filter(k => k.startsWith(`${LIVE}/me-1`)).length
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const [first, seen] = [writes(), [] as number[]]
+  for (let i = 0; i < 6; i++) { await clock.advance(30_000); seen.push(writes() - first) }
+  const per = seen[2]!
+  expect(per > 0).toBe(true)
+  expect(seen).toEqual([0, 0, per, per, per, 2 * per])
+  await $.tool.call({ tool: 'mcp__roster__update', notes: ['rendering'] } as never)
+  expect(writes() - first).toBe(3 * per)
+})
+
 // ---------- one claim folder for the whole machine ----------
 
 const SHARED_LOCKS = WIN ? 'D:/appdata/roster/locks' : '/data/appdata/roster/locks'

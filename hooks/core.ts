@@ -420,6 +420,8 @@ export function capNotes(notes: readonly string[]): string[] {
 
 export const LIVE_GRACE_MS = 60_000
 export const HEARTBEAT_STALE_MS = 3 * 60_000
+/** An unchanged card is written again this often: a tick can fail or run late before the card reads as stale. */
+export const HEARTBEAT_MS = 90_000
 export const DEAD_DELETE_MS = 10 * 60_000
 
 /**

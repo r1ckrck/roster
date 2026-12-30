@@ -1,6 +1,6 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
-  CARD_VERSION, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
+  CARD_VERSION, HEARTBEAT_MS, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
   WAIT_MAX_MIN, FIRST_CLAIM_MS, GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, addMachineRun, aheadInLine, attributeChanges, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard, projectFreeText,
@@ -106,6 +106,8 @@ type State = {
   looks: Map<string, { mtimeMs: number; at: number }>
   ticking: boolean
   machineWritten: boolean
+  /** The last write of each card file, by path: its text without the time, and when. */
+  cardsWritten: Map<string, { body: string; at: number }>
   nudged: Set<string>
   /** hall on homelab, or null when this device has no client file for it. */
   hall: Hall | null
@@ -333,13 +335,23 @@ function machineCardOf(s: State, now: number): MachineCard {
 
 const machineCardPath = (s: State, id: string) => `${s.machineDir}/${id}.json`
 
+/** Writes a card when it says something new, or as its heartbeat. */
+async function writeCard($: $, s: State, path: string, card: Card | MachineCard, now: number): Promise<void> {
+  const body = JSON.stringify({ ...card, updatedAt: '' })
+  const last = s.cardsWritten.get(path)
+  if (last?.body === body && now - last.at < HEARTBEAT_MS) return
+  await writeWhole($, s, path, JSON.stringify(card, null, 2) + '\n')
+  s.cardsWritten.set(path, { body, at: now })
+}
+
 /** The machine card exists only while this session holds or waits for a machine resource. */
 async function writeMachineNow($: $, s: State, now: number): Promise<void> {
   if (s.mholds.length || s.waiting.length) {
-    await writeWhole($, s, machineCardPath(s, s.sessionId), JSON.stringify(machineCardOf(s, now), null, 2) + '\n')
+    await writeCard($, s, machineCardPath(s, s.sessionId), machineCardOf(s, now), now)
     s.machineWritten = true
   } else if (s.machineWritten) {
     s.machineWritten = false
+    s.cardsWritten.delete(machineCardPath(s, s.sessionId))
     await deleteFile($, s, machineCardPath(s, s.sessionId))
   }
 }
@@ -349,14 +361,18 @@ async function writeCardNow($: $, s: State): Promise<void> {
   const oldId = id !== s.sessionId ? s.sessionId : null
   const hadMachine = s.machineWritten
   if (oldId) {
-    // A /clear goes on under a new session id: the claims move to it, and the new cards are written before the old go.
+    // A /clear or /resume goes on under another session id: the claims move to it, and the new cards are written before the old go.
     s.priorIds.add(s.sessionId)
+    // Back in a session it had before: that one is live again, to be ended when this one leaves it.
+    s.priorIds.delete(id)
+    s.hall?.ended.delete(id)
+    s.cardsWritten.clear()
     s.sessionId = id
     s.machineWritten = false
     await moveLocks($, s)
   }
   const now = await $.clock.now()
-  await writeWhole($, s, `${s.liveDir}/${s.sessionId}.json`, JSON.stringify(cardOf(s, now), null, 2) + '\n')
+  await writeCard($, s, `${s.liveDir}/${s.sessionId}.json`, cardOf(s, now), now)
   await writeMachineNow($, s, now)
   if (oldId) {
     const old = `${s.liveDir}/${oldId}.json`
@@ -818,7 +834,7 @@ function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: stri
 
 /**
  * Peers holding a project resource, less holds the person freed with `/roster free`, and less the holds of
- * a card not refreshed for HEARTBEAT_STALE_MS: a working roster rewrites its card every tick, busy or idle,
+ * a card not refreshed for HEARTBEAT_STALE_MS: a working roster rewrites its card every HEARTBEAT_MS, busy or idle,
  * so a silent one is a session whose roster has stopped, and its holds would otherwise never go.
  */
 const holdersOf = (s: State, resource: string, now: number) => s.peers.filter(p =>
@@ -1230,7 +1246,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
     freedPath: `${configDir}/roster/freed.json`,
     mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
     running: new Map(), pid: (await $.process.hookEnv().catch(() => ({} as Record<string, string>))).CLAUDE_PID, ticking: false,
-    machineWritten: false, nudged: new Set(), hall: null, hallTickAt: null,
+    machineWritten: false, cardsWritten: new Map(), nudged: new Set(), hall: null, hallTickAt: null,
     host: shortHost((await $.process.run(['hostname'], { timeoutMs: 3_000 }).catch(() => null))?.stdout ?? ''),
     user: (isWin ? await $.env.get('USERNAME') : await $.env.get('USER')) ?? '', looks: new Map(),
   }
@@ -1675,7 +1691,8 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     const s = S
-    if (s && e.reason !== 'clear') {
+    // After a /clear or a /resume the process goes on under another session id, which the next card write picks up.
+    if (s && e.reason !== 'clear' && e.reason !== 'resume') {
       S = null
       s.tick?.cancel()
       if (s.hall) hangUp(s.hall)
