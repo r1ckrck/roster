@@ -27,14 +27,12 @@ export type Hall = {
   person: string | null
   /** The sync under way, which a send waits for rather than racing. */
   inflight: Promise<boolean> | null
-  /** Why the last call failed, as the agent and the log read it; null after a success. */
+  /** Why the last sync failed, as the agent reads it; null after a success. */
   lastError: string | null
-  /** The first failed sync since the last success that hall did not answer, and whether that outage was logged. */
+  /** The first and the last failed sync since the last success, and whether the person was told. */
   downSince: number | null
-  downLogged: boolean
-  /** The last failed sync hall did not answer, and the last refusal logged (a 401, a 403). */
   lastDownAt: number | null
-  lastRefusal: string | null
+  isPersonTold: boolean
   /** The api /v1/health reported at start, null until it answers. */
   api: string | null
 }
@@ -44,7 +42,12 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, downLogged: false, lastDownAt: null, lastRefusal: null, api: null }
+  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, api: null }
+}
+
+/** The technical detail behind a plain line: the debug log alone, never the screen. */
+function detail($: $, text: string): void {
+  $.ui.log(text, { to: 'debug' })
 }
 
 async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
@@ -64,35 +67,29 @@ export async function checkApi($: $, h: Hall): Promise<void> {
   try {
     const { data } = await call<Health>($, h, 'GET', '/v1/health', undefined, SYNC_TIMEOUT_MS)
     h.api = data?.api ?? null
-    if (data?.api && data.api !== HALL_API) $.ui.log(`roster: hall serves api ${data.api}; roster was built for ${HALL_API}.`)
+    if (data?.api && data.api !== HALL_API) detail($, `hall serves api ${data.api}; roster was built for ${HALL_API}`)
   } catch { /* the next sync says whether hall is there */ }
 }
 
-/** How long hall must stay unreachable before it is logged: hall's own online window, when the card shows offline. */
-export const OUTAGE_LOG_MS = 120_000
+/** How long syncs must keep failing before the person is told. Measured: dropouts that heal by themselves last up to 6 minutes. */
+export const OUTAGE_TELL_MS = 600_000
 
-/** Records an answer that says something is wrong (a 401, a 403) once in the debug log, and keeps it for the agent's next send. */
-function failed($: $, h: Hall, why: string): false {
-  if (h.lastRefusal !== why) $.ui.log(`roster: hall sync failed: ${why}`)
-  h.lastRefusal = why
-  h.lastError = why
-  // hall answered: it is reachable, so any outage ends here.
-  h.downSince = null
-  h.downLogged = false
-  return false
-}
+const MESSAGES_DOWN = "Messages to and from your other devices and Pi agents aren't getting through. A line here will say when they do."
+const MESSAGES_REFUSED = "Messages to and from your other devices and Pi agents aren't getting through: hall doesn't accept this device's key, so it needs a new one."
+const MESSAGES_BACK = 'Messages to and from your other devices and Pi agents are getting through again.'
 
-/** No answer: a flaky link drops and recovers within a tick or two, so only an outage of OUTAGE_LOG_MS is logged, once. */
-async function unreachable($: $, h: Hall, why: string): Promise<false> {
+/** A sync that failed: the detail goes to the debug log, and the person hears of it once, after OUTAGE_TELL_MS without a success. */
+async function failed($: $, h: Hall, why: string, cause: string, isKeyRefused = false): Promise<false> {
   h.lastError = why
+  detail($, `hall sync failed: ${cause}`)
   const now = await $.clock.now()
   // Failures further apart than three ticks (a machine that slept between them) start a new outage.
-  if (h.lastDownAt !== null && now - h.lastDownAt > 90_000) { h.downSince = null; h.downLogged = false }
+  if (h.lastDownAt !== null && now - h.lastDownAt > 90_000) h.downSince = null
   h.lastDownAt = now
   h.downSince ??= now
-  if (!h.downLogged && now - h.downSince >= OUTAGE_LOG_MS) {
-    $.ui.log(`roster: hall not reachable for ${Math.round((now - h.downSince) / 60_000)} min: ${why}`)
-    h.downLogged = true
+  if (!h.isPersonTold && now - h.downSince >= OUTAGE_TELL_MS) {
+    $.ui.log(isKeyRefused ? MESSAGES_REFUSED : MESSAGES_DOWN)
+    h.isPersonTold = true
   }
   return false
 }
@@ -109,7 +106,10 @@ async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
     const { status, data } = await call<SyncResponse & { error?: string; message?: string }>(
       $, h, 'POST', '/v1/sync', { card, cursor: h.cursor, ack }, SYNC_TIMEOUT_MS,
     )
-    if (status !== 200 || !data?.cursor) return failed($, h, `${status}${data?.error ? ` ${data.error}` : ''}${data?.message ? `: ${data.message}` : ''}`)
+    if (status !== 200 || !data?.cursor) {
+      const why = `${status}${data?.error ? ` ${data.error}` : ''}${data?.message ? `: ${data.message}` : ''}`
+      return failed($, h, `hall refused (${why})`, why, status === 401)
+    }
     h.ack = h.ack.filter(id => !ack.includes(id))
     h.cursor = data.cursor
     h.view = applySync(h.view, data)
@@ -124,14 +124,13 @@ async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
     }
     h.synced.add(card.sessionId)
     h.lastError = null
-    h.lastRefusal = null
-    if (h.downLogged) $.ui.log('roster: hall reachable again.')
+    if (h.isPersonTold) $.ui.log(MESSAGES_BACK)
     h.downSince = null
-    h.downLogged = false
     h.lastDownAt = null
+    h.isPersonTold = false
     return true
   } catch (err) {
-    return unreachable($, h, `not reachable (${String(err)})`)
+    return failed($, h, 'hall did not answer', String(err))
   }
 }
 
@@ -180,7 +179,8 @@ export async function send($: $, h: Hall, from: string, input: Record<string, un
       h.threads.set(data.id, req.thread ?? data.id)
       return sendText(data)
     } catch (err) {
-      if (attempt) return `hall: did not answer twice (${String(err)}); the message may or may not have arrived.`
+      detail($, `hall send failed: ${String(err)}`)
+      if (attempt) return 'hall: did not answer twice; the message may or may not have arrived.'
     }
   }
 }
@@ -194,7 +194,8 @@ export async function list($: $, h: Hall, input: Record<string, unknown>, mine: 
     if (status !== 200 || !data) return errorText(status, data as never)
     return renderCards(data.cards, now, mine)
   } catch (err) {
-    return `hall: not reachable (${String(err)}).`
+    detail($, `hall call failed: ${String(err)}`)
+    return 'hall: not reachable right now.'
   }
 }
 
@@ -208,6 +209,7 @@ export async function thread($: $, h: Hall, input: Record<string, unknown>): Pro
     for (const m of data.messages) h.threads.set(m.id, m.thread)
     return renderThread(data.messages)
   } catch (err) {
-    return `hall: not reachable (${String(err)}).`
+    detail($, `hall call failed: ${String(err)}`)
+    return 'hall: not reachable right now.'
   }
 }

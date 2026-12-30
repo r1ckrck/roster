@@ -1027,23 +1027,24 @@ async function freeProjectResource($: $, s: State, resource: string): Promise<st
   const now = await $.clock.now()
   const holders = holdersOf(s, resource, now).map(p => p.name)
   const mine = s.holds.some(h => h.resource === resource)
-  if (!holders.length && !mine) return `roster: nobody here holds ${resource}.`
+  if (!holders.length && !mine) return `Nobody here holds ${resource}.`
   const freed = { ...s.projectFreed, [resource]: iso(now) }
   try {
     await $.fs.write(projectFreedPath(s), JSON.stringify(freed, null, 2) + '\n')
   } catch (err) {
-    return `roster: could not record the free (${String(err)}); nothing changed.`
+    $.ui.log(`/roster free failed: ${String(err)}`, { to: 'debug' })
+    return `Couldn't free ${resource}; nothing changed. Try it again.`
   }
   s.projectFreed = freed
   if (mine) await releaseHold($, s, resource, null, false)
   await persist($, s)
   await refresh($, s, true)
-  return `roster: freed ${resource} from ${[...holders, ...(mine ? [`${s.name} (this session)`] : [])].join(', ')}. They are told on their next step; a session it stopped is woken.`
+  return `Freed ${resource} from ${[...holders, ...(mine ? [`${s.name} (this session)`] : [])].join(', ')}. They are told on their next step; a session it stopped is woken.`
 }
 
 /** `/roster free <resource>`: the person clears every current hold on a resource, of this project or the machine. */
 async function freeResource($: $, s: State, name: string): Promise<string> {
-  if (!name) return 'roster: name the resource to free, such as /roster free build.'
+  if (!name) return 'Name the resource to free, such as /roster free build.'
   // Machine resources go by lower case; a project resource keeps its name as written.
   const resource = name.toLowerCase()
   if (!isMachineResource(s.config, resource)) return freeProjectResource($, s, name)
@@ -1054,7 +1055,8 @@ async function freeResource($: $, s: State, name: string): Promise<string> {
   try {
     await $.fs.write(s.freedPath, JSON.stringify({ ...s.freed, [resource]: iso(now) }, null, 2) + '\n')
   } catch (err) {
-    return `roster: could not record the free (${String(err)}); nothing changed.`
+    $.ui.log(`/roster free failed: ${String(err)}`, { to: 'debug' })
+    return `Couldn't free ${resource}; nothing changed. Try it again.`
   }
   s.freed = { ...s.freed, [resource]: iso(now) }
   // Only a claim made before the free: one taken a moment after it stands.
@@ -1069,8 +1071,8 @@ async function freeResource($: $, s: State, name: string): Promise<string> {
   await refresh($, s, true)
   await wakeWaiters($, s, resource, holders[0] ?? 'nobody', 'freed')
   return holders.length
-    ? `roster: freed ${resource} from ${holders.join(', ')}. They are told on their next step; the first in line was messaged.`
-    : `roster: nobody held ${resource}.`
+    ? `Freed ${resource} from ${holders.join(', ')}. They are told on their next step; the first in line was messaged.`
+    : `Nobody held ${resource}.`
 }
 
 const TOOLS = [
@@ -1175,7 +1177,10 @@ async function isRemoteSpawnOf($: $, s: State): Promise<boolean> {
   if ((s.isInteractive && !wantsName) || s.isWin || !s.pid) return false
   const r = await $.process.run(['ps', '-ww', '-o', 'args=', '-p', s.pid], { timeoutMs: 3_000 }).catch(() => null)
   if (r?.exitCode !== 0) {
-    if (wantsName) $.ui.log('roster: ROSTER_NAME is set, but this session\'s command line could not be read: it keeps its own name')
+    if (wantsName) {
+      $.ui.log('The fixed name set for this session could not be applied, so it keeps its own.')
+      $.ui.log(`ROSTER_NAME not applied: ps exited ${r?.exitCode ?? 'without an answer'}`, { to: 'debug' })
+    }
     return false
   }
   return /\s--sdk-url[\s=]/.test(r.stdout)
@@ -1189,7 +1194,7 @@ async function isRemoteSpawnOf($: $, s: State): Promise<boolean> {
 async function fixedNameOf($: $): Promise<string | null> {
   const name = (await $.env.get('ROSTER_NAME'))?.trim()
   if (!name) return null
-  if (!/^[A-Za-z0-9._-]{1,40}$/.test(name)) { $.ui.log(`roster: ROSTER_NAME "${name}" is not a name (letters, digits, . _ -, up to 40): it is ignored`); return null }
+  if (!/^[A-Za-z0-9._-]{1,40}$/.test(name)) { $.ui.log(`The fixed name "${name}" can't be used, so this session keeps its own. A name takes letters, digits, dots, dashes and underscores, up to 40.`); return null }
   return name
 }
 
@@ -1282,7 +1287,7 @@ async function checkIgnored($: $, s: State): Promise<void> {
     const key = pathKey(s.root, s.isWin)
     if (warned.includes(key)) return
     await $.store.set('unignored', [...warned, key])
-    $.ui.toast(`roster: .claude/live/ is not ignored by git in ${s.root}. Add .claude/ (or .claude/live/) to .gitignore.`, { timeoutMs: 10_000 })
+    $.ui.toast(`Git would commit roster's own files in this project. Add .claude/live/ to its .gitignore.`, { timeoutMs: 10_000 })
   } catch { /* nothing to say */ }
 }
 
@@ -1385,7 +1390,8 @@ export const register: Register = (on, options) => {
     } catch (err) {
       S = null
       isOff = true
-      $.ui.log(`roster: could not start, so it stays off this session: ${String(err)}`)
+      $.ui.log("Couldn't start, so this session and your others don't see each other. Restart the session to try again.")
+      $.ui.log(`could not start: ${String(err)}`, { to: 'debug' })
     }
     return r
   })
@@ -1431,17 +1437,18 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'roster' }, async ($, e) => {
     const s = S
-    if (!s) return { text: 'roster is off in this session: it could not start (the debug log says why).' }
+    if (!s) return { text: "Couldn't start in this session. Restart the session to try again." }
     const [verb, resource] = e.args.trim().split(/\s+/)
     try {
       // Only the person frees a hold: an agent stopped by one must not free it through a peer or plugin prompt.
       if (verb === 'free') {
-        if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return { text: 'roster: only the person can free a hold, by typing /roster free.' }
+        if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return { text: 'Only the person can free a hold, by typing /roster free.' }
         return { text: await freeResource($, s, resource ?? '') }
       }
       return { text: await board($, s) }
     } catch (err) {
-      return { text: `roster: that failed (${String(err)}).` }
+      $.ui.log(`/roster failed: ${String(err)}`, { to: 'debug' })
+      return { text: "That didn't work. Try it again." }
     }
   })
 
@@ -1449,7 +1456,7 @@ export const register: Register = (on, options) => {
     const s = S
     if (!s) {
       if (!e.tool.startsWith('mcp__roster__')) return next(e)
-      return { result: isOff ? 'roster is off in this session: it could not start (the debug log says why).' : 'roster is still starting: try again in a few seconds.' }
+      return { result: isOff ? 'roster is off in this session: it could not start.' : 'roster is still starting: try again in a few seconds.' }
     }
 
     if (e.tool.startsWith('mcp__roster__')) {

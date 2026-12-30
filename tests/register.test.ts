@@ -11,14 +11,14 @@ const LIVE = `${ROOT}/.claude/live`
 const SESSIONS = `${HOME}/.claude/sessions`
 const T0 = Date.parse('2026-10-21T12:00:00.000Z')
 
-type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; noGit?: boolean; untrackedAll?: string; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
+type World = { files: Map<string, string>; dirty: string; ran: string[][]; toasts: string[]; id: string; tools: string[]; toolsAtHostname?: string[]; args?: string; slowChmod?: (() => void)[]; landed: string[]; logs: string[]; debug: string[]; noGit?: boolean; untrackedAll?: string; mtimes: Map<string, number>; writes: string[]; alive: Set<number> }
 
 const norm = (p: string) => p.replace(/\\/g, '/')
 /** A path as the engine hands it over on this host. */
 const native = (p: string) => (WIN ? p.replace(/\//g, '\\') : p)
 
 function world(on: On, files: Record<string, string>, dirty = '', env: Record<string, string> = {}): World {
-  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], landed: [], logs: [], alive: new Set([4242]) }
+  const w: World = { files: new Map(Object.entries(files).map(([k, v]) => [norm(k), v])), dirty, ran: [], toasts: [], id: 'me-1', tools: [], mtimes: new Map(), writes: [], landed: [], logs: [], debug: [], alive: new Set([4242]) }
   // Each file has a version, as the engine's conditional writes and removals use.
   const versions = new Map<string, number>()
   let seq = 1
@@ -107,7 +107,8 @@ function world(on: On, files: Record<string, string>, dirty = '', env: Record<st
   })
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
   on('ui.toast', ($, e) => { w.toasts.push(e.text); return { value: undefined } })
-  on('ui.log', ($, e) => { w.logs.push(String((e as { text?: unknown }).text ?? '')); return { value: undefined } })
+  // On screen, or in the debug log alone.
+  on('ui.log', ($, e) => { (e.to === 'debug' ? w.debug : w.logs).push(e.text); return { value: undefined } })
   on('tool.register', ($, e) => { w.tools.push(e.name); return { value: { tool: e.name } } })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
@@ -243,7 +244,7 @@ test('/roster free lets a stuck project hold go: the command then runs, and the 
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   expect((await $.tool.call({ tool: 'Bash', command: 'npm run build' })).deny ?? '').toContain('/roster free build')
   const freed = await $.command.run({ command: 'roster', args: 'free build', origin: { kind: 'composer' } } as never)
-  expect(JSON.stringify(freed)).toContain('freed build from art')
+  expect(JSON.stringify(freed)).toContain('Freed build from art')
   await $.tool.call({ tool: 'Bash', command: 'npm run build' })
   expect(ran).toBe(1)
 })
@@ -254,7 +255,7 @@ test('only the person frees a hold: /roster free from a peer or plugin prompt is
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   for (const kind of ['peer', 'plugin']) {
     const r = await $.command.run({ command: 'roster', args: 'free build', origin: { kind } } as never)
-    expect(JSON.stringify(r)).toContain('only the person can free a hold')
+    expect(JSON.stringify(r)).toContain('Only the person can free a hold')
   }
   expect(w.files.has(`${LIVE}/freed.txt`)).toBe(false)
 })
@@ -264,7 +265,7 @@ test('a project resource keeps its case when freed, and its free stays in this p
   const w = world(on, baseFiles({ [`${LIVE}/art-1.json`]: peerCard({ holds: [{ ...buildHold, resource: 'webBuild' }] }) }))
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const r = await $.command.run({ command: 'roster', args: 'free webBuild', origin: { kind: 'composer' } } as never)
-  expect(JSON.stringify(r)).toContain('freed webBuild from art')
+  expect(JSON.stringify(r)).toContain('Freed webBuild from art')
   expect(Object.keys(JSON.parse(w.files.get(`${LIVE}/freed.txt`) ?? '{}'))).toEqual(['webBuild'])
   expect(w.files.has(`${HOME}/.claude/roster/freed.json`)).toBe(false)
 })
@@ -759,7 +760,7 @@ test('/roster free clears a stuck gpu hold for everyone', async ($, on) => {
   on('tool.call', () => { ran++; return { result: { stdout: '', stderr: '', interrupted: false } } })
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const freed = await $.command.run({ command: 'roster', args: 'free gpu', origin: { kind: 'composer' } } as never)
-  expect(String((freed as { text?: string }).text)).toContain('freed gpu from comfy-pc')
+  expect(String((freed as { text?: string }).text)).toContain('Freed gpu from comfy-pc')
   expect(Object.keys(JSON.parse(w.files.get(`${HOME}/.claude/roster/freed.json`) ?? '{}'))).toEqual(['gpu'])
   await $.tool.call({ tool: 'Bash', command: 'bl.cmd run a' })
   expect(ran).toBe(1)
@@ -1240,44 +1241,59 @@ test('every tool is registered before start-up work: remote control fixes a sess
   expect(w.toolsAtHostname).toEqual(['board', 'hold', 'release', 'update', 'wait', 'send', 'list', 'thread'])
 })
 
-test('hall unreachable is logged only after 2 minutes, once, with one line when it is back; a refusal at once', async ($, on) => {
+const DOWN = "Messages to and from your other devices and Pi agents aren't getting through. A line here will say when they do."
+const BACK = 'Messages to and from your other devices and Pi agents are getting through again.'
+
+test('messages down: the screen says so once after 10 minutes and once when they are back; the detail goes to the debug log', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
   const h = fakeHall(on)
-  let down = false
-  h.answer = path => { if (down && path === '/v1/sync') throw new Error('no complete answer within 5000ms'); return undefined }
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const hallLogs = () => w.logs.filter(l => l.includes('hall'))
-  // A flaky link: down for 90 s, then back. Silent.
-  down = true
-  for (let i = 0; i < 3; i++) await clock.advance(30_000)
-  down = false
-  await clock.advance(30_000)
-  expect(hallLogs()).toEqual([])
-  // A real outage: logged once, at 2 minutes (not before: the success above reset it); then one line when it is back.
-  down = true
-  for (let i = 0; i < 4; i++) await clock.advance(30_000)
-  expect(hallLogs()).toEqual([])
-  for (let i = 0; i < 4; i++) await clock.advance(30_000)
-  down = false
-  await clock.advance(30_000)
-  expect(hallLogs().filter(l => l.includes('not reachable for 2 min')).length).toBe(1)
-  expect(hallLogs().filter(l => l === 'roster: hall reachable again.').length).toBe(1)
-  // hall answers, but refuses: logged at once, and once while it keeps refusing between drops.
+  const ticks = async (n: number) => { for (let i = 0; i < n; i++) await clock.advance(30_000) }
+  const drop = (path: string) => { if (path === '/v1/sync') throw new Error('no complete answer within 5000ms'); return undefined }
   const refuse = (path: string) => (path === '/v1/sync' ? { status: 401, body: { error: 'unauthorized', message: 'bad token' } } : undefined)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  // A dropout of 9 minutes that heals: nothing on screen, the cause in the debug log.
+  h.answer = drop
+  await ticks(18)
+  h.answer = undefined
+  await ticks(1)
+  expect(w.logs).toEqual([])
+  expect(w.debug.filter(l => l.startsWith('hall sync failed: HooksError')).length).toBe(18)
+  // Down for longer: told at 10 minutes (the first failure is at the first tick), not before, and once.
+  h.answer = drop
+  await ticks(20)
+  expect(w.logs).toEqual([])
+  await ticks(1)
+  expect(w.logs).toEqual([DOWN])
+  // Still down after the machine slept for 8 hours: not told again.
+  await clock.advance(8 * 3_600_000)
+  await ticks(30)
+  expect(w.logs).toEqual([DOWN])
+  h.answer = undefined
+  await ticks(2)
+  expect(w.logs).toEqual([DOWN, BACK])
+  // hall answers but refuses this device's key: the same wait, and the line says what is needed.
   h.answer = refuse
-  await clock.advance(30_000)
-  expect(hallLogs().at(-1)).toBe('roster: hall sync failed: 401 unauthorized: bad token')
-  h.answer = path => { if (path === '/v1/sync') throw new Error('drop'); return undefined }
-  await clock.advance(30_000)
-  h.answer = refuse
-  await clock.advance(30_000)
-  expect(hallLogs().filter(l => l.includes('401')).length).toBe(1)
-  // A refusal ended the outage: a new drop is not logged at once.
-  h.answer = path => { if (path === '/v1/sync') throw new Error('drop'); return undefined }
-  const before = hallLogs().length
-  await clock.advance(30_000)
-  expect(hallLogs().length).toBe(before)
+  await ticks(20)
+  expect(w.logs.length).toBe(2)
+  await ticks(10)
+  expect(w.logs.length).toBe(3)
+  expect(w.logs[2]).toContain('needs a new one')
+  expect(w.debug.some(l => l.includes('401 unauthorized: bad token'))).toBe(true)
+  h.answer = undefined
+  await ticks(1)
+  expect(w.logs.at(-1)).toBe(BACK)
+})
+
+test('a send while hall does not answer says so without the error name', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  const w = world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
+  const h = fakeHall(on)
+  h.answer = () => { throw new Error('aborted') }
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/art', body: 'hi' } as never)
+  expect(r.result).toBe('hall: nothing was sent: hall did not answer.')
+  expect(w.debug.some(l => l.includes('HooksError'))).toBe(true)
 })
 
 test('without a hall client file, roster registers no hall tools and makes no call', async ($, on) => {
