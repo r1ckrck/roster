@@ -47,7 +47,17 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 		sendMessage: (m, o) => { sent.push({ content: m.content, deliverAs: o.deliverAs, triggerTurn: o.triggerTurn }); },
 		getSessionName: () => "drafter",
 	};
-	const hall = { calls: [] as { path: string; body: any }[], inbox: [] as any[], acked: [] as string[] };
+	const wake: (() => void)[] = [];
+	const hall = {
+		calls: [] as { path: string; body: any }[], inbox: [] as any[], acked: [] as string[],
+		/** Polls held open now. */
+		open: 0,
+		isAway: false,
+		hasPolls: true,
+		deliver(m: any) { hall.inbox.push(m); hall.release(); },
+		/** Answers the held polls as things stand. */
+		release() { for (const w of wake.splice(0)) w(); },
+	};
 	let now = Date.parse("2026-12-18T12:00:00.000Z");
 	const alive = new Set<number>([process.pid]);
 	const env: Env = {
@@ -59,12 +69,23 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 			const path = url.replace("http://hall.test", "");
 			const body = init.body ? JSON.parse(String(init.body)) : null;
 			hall.calls.push({ path, body });
+			if (hall.isAway) throw new TypeError("fetch failed");
 			const reply = (status: number, b: unknown) => new Response(JSON.stringify(b), { status });
-			if (path === "/v1/sync") {
+			const address = `neha/cortex/proj/${body?.card?.name}`;
+			const take = () => hall.inbox.filter(m => !(body.have ?? []).includes(m.id));
+			if ((path === "/v1/poll" && hall.hasPolls) || path === "/v1/sync") {
 				hall.acked.push(...(body.ack ?? []));
 				hall.inbox = hall.inbox.filter(m => !hall.acked.includes(m.id));
-				const me = { ...body.card, person: "neha", address: `neha/cortex/proj/${body.card.name}` };
-				return reply(200, { cursor: "c", snapshot: true, now: "", cards: [me], gone: [], messages: hall.inbox });
+				if (path === "/v1/sync") return reply(200, { cursor: "c", snapshot: true, now: "", cards: [{ ...body.card, person: "neha", address }], gone: [], messages: hall.inbox });
+				if (body.wait && !take().length) {
+					hall.open++;
+					await new Promise<void>((resolve, reject) => {
+						wake.push(resolve);
+						init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+					}).finally(() => { hall.open--; });
+					if (hall.isAway) throw new TypeError("terminated");
+				}
+				return reply(200, { address, person: "neha", now: "", messages: take() });
 			}
 			if (path === "/v1/end") return reply(200, { ok: true });
 			if (path === "/v1/messages") return reply(200, { id: body.id, state: "delivered", to: body.to, toSession: null });
@@ -105,7 +126,7 @@ test("driven by baton (BATON_TASK), Pi keeps its card and sync but gets no hall 
 	await t.settle();
 	await t.fire("agent_settled");
 	await t.settle();
-	assert.ok(t.hall.calls.some(c => c.path === "/v1/sync"), "the card syncs");
+	assert.ok(t.hall.calls.some(c => c.path === "/v1/poll"), "the card reaches hall");
 	assert.deepEqual(t.active().filter(n => n.startsWith("hall_")), []);
 	assert.equal(t.sent.length, 0);
 	assert.deepEqual(t.hall.acked, []);
@@ -142,11 +163,86 @@ test("a message wakes an idle Pi session, labelled with whose agent sent it, and
 	assert.equal(t.sent[0]!.deliverAs, "followUp");
 	assert.equal(t.sent[0]!.triggerTurn, true);
 	assert.match(t.sent[0]!.content, /^\[message from local-AI-plan on r1ckrck-mbp · r1ckrck's agent\]\n {2}Take the render queue\.\n\[to reply: message m-1\]$/);
-	const card = t.hall.calls.find(c => c.path === "/v1/sync")!.body.card;
+	const card = t.hall.calls.find(c => c.path === "/v1/poll")!.body.card;
 	assert.equal(card.project, "proj");
 	assert.ok(t.hall.acked.includes("m-1"));
 	await t.fire("session_shutdown");
 	assert.deepEqual(t.hall.calls.at(-1), { path: "/v1/end", body: { sessionId: "p-1" } });
+});
+
+test("one request stays open at hall: a message through it wakes an idle Pi at once; closing Pi ends it", async () => {
+	const t = setup();
+	await t.fire("session_start");
+	await t.settle();
+	assert.equal(t.hall.open, 1);
+	assert.deepEqual(t.hall.calls.map(c => c.body.wait), [undefined, 45]);
+	t.hall.deliver(message("m-1", "Now?"));
+	await t.settle();
+	assert.equal(t.sent.length, 1);
+	assert.deepEqual([t.hall.acked, t.hall.open], [["m-1"], 1]);
+	await t.fire("session_shutdown");
+	await t.settle();
+	assert.equal(t.hall.open, 0);
+	assert.equal(t.hall.calls.at(-1)!.path, "/v1/end");
+});
+
+test("a message a busy or driven Pi holds is not sent to it again", async () => {
+	const t = setup({ mode: "rpc", env: { BATON_TASK: "task-1" } });
+	await t.fire("session_start");
+	await t.settle();
+	t.hall.deliver(message("m-1", "Later."));
+	await t.settle();
+	assert.deepEqual(t.hall.calls.at(-1)!.body.have, ["m-1"]);
+	assert.equal(t.hall.open, 1);
+	await t.fire("session_shutdown");
+});
+
+test("hall restarted: Pi asks again after a second, by a short call first, and gets what came meanwhile", async () => {
+	const t = setup();
+	await t.fire("session_start");
+	await t.settle();
+	t.hall.isAway = true;
+	t.hall.release();
+	await t.settle();
+	const before = t.hall.calls.length;
+	await new Promise(r => setTimeout(r, 500));
+	assert.equal(t.hall.calls.length, before, "no hammering");
+	t.hall.isAway = false;
+	t.hall.inbox.push(message("m-1", "While hall was away."));
+	await new Promise(r => setTimeout(r, 700));
+	assert.equal(t.hall.calls[before]!.body.wait, undefined);
+	assert.equal(t.sent.length, 1);
+	assert.equal(t.hall.open, 1);
+	await t.fire("session_shutdown");
+});
+
+test("after the machine slept, the request that was open is given up and hall is asked anew", async t0 => {
+	t0.mock.timers.enable({ apis: ["setInterval"] });
+	const t = setup();
+	await t.fire("session_start");
+	await t.settle();
+	const before = t.hall.calls.length;
+	// The open request never answers: its connection died while the lid was closed.
+	t.hall.inbox.push(message("m-1", "While you slept."));
+	t.advance(8 * 3_600_000);
+	t0.mock.timers.tick(30_000);
+	await t.settle();
+	assert.equal(t.hall.calls[before]!.body.wait, undefined);
+	assert.equal(t.sent.length, 1);
+	assert.equal(t.hall.open, 1);
+	await t.fire("session_shutdown");
+});
+
+test("a hall without polls is synced instead", async () => {
+	const t = setup();
+	t.hall.hasPolls = false;
+	t.hall.inbox.push(message("m-1", "By sync."));
+	await t.fire("session_start");
+	await t.settle();
+	assert.equal(t.sent.length, 1);
+	assert.match(t.sent[0]!.content, /r1ckrck's agent\]/);
+	assert.ok(t.hall.acked.includes("m-1"));
+	await t.fire("session_shutdown");
 });
 
 test("a reply needs only the message id and a body; after a restart hall is asked who sent it", async () => {

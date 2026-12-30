@@ -8,8 +8,8 @@ import {
   parseRun, pathKey, queueBlock, relPath, renderBoard, renderMachineBoard, renderMachineNote, renderStartNote, sharedNote,
   shorten, snapshot, wakeText,
 } from './core.ts'
-import { hallCard, messagesText } from './hall-core.ts'
-import { checkApi, endSession, list as hallList, markShown, openHall, send as hallSend, sync as hallSync, thread as hallThread, troubleLine, unshow } from './hall.ts'
+import { SLEPT_MS, hallCard, messagesText } from './hall-core.ts'
+import { checkApi, endSession, hangUp, list as hallList, listen, markShown, openHall, send as hallSend, sync as hallSync, thread as hallThread, troubleLine, unshow } from './hall.ts'
 import type { Hall } from './hall.ts'
 import type { Message } from './hall-types.ts'
 import type {
@@ -109,6 +109,8 @@ type State = {
   nudged: Set<string>
   /** hall on homelab, or null when this device has no client file for it. */
   hall: Hall | null
+  /** When the last tick looked at hall. */
+  hallTickAt: number | null
 }
 
 let S: State | null = null
@@ -211,7 +213,7 @@ async function readRegistry($: $, s: State): Promise<RegistryEntry[] | null> {
 async function gitDirty($: $, s: State): Promise<string[] | null> {
   if (!s.isGit) return null
   try {
-    const r = await $.process.run(['git', 'status', '--porcelain', '-z'], { cwd: s.gitTop })
+    const r = await $.process.run(['git', '--no-optional-locks', 'status', '--porcelain', '-z'], { cwd: s.gitTop })
     if (r.exitCode !== 0) return null
     // roster's own files are never a change of the agent's (the Edit path skips them too).
     const dirty = parseGitStatus(r.stdout).filter(f => !isInside(`${s.gitTop}/${f}`, s.liveDir, s.isWin) && !isInside(s.liveDir, `${s.gitTop}/${f}`, s.isWin))
@@ -219,7 +221,7 @@ async function gitDirty($: $, s: State): Promise<string[] | null> {
     // a folder too big to list (a .venv, a new build/) stays one entry, and is not listed again while it stands.
     const folders = dirty.filter(d => d.endsWith('/')).join('\0')
     if (!folders || dirty.length > UNTRACKED_LIST_MAX || folders === s.tooManyUntracked) return dirty
-    const all = await $.process.run(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: s.gitTop })
+    const all = await $.process.run(['git', '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: s.gitTop })
     const listed = all.exitCode === 0 ? parseGitStatus(all.stdout).filter(f => !isInside(`${s.gitTop}/${f}`, s.liveDir, s.isWin)) : null
     if (listed && listed.length <= CHANGES_CHECK_MAX) return listed
     s.tooManyUntracked = folders
@@ -1228,7 +1230,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
     freedPath: `${configDir}/roster/freed.json`,
     mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
     running: new Map(), pid: (await $.process.hookEnv().catch(() => ({} as Record<string, string>))).CLAUDE_PID, ticking: false,
-    machineWritten: false, nudged: new Set(), hall: null,
+    machineWritten: false, nudged: new Set(), hall: null, hallTickAt: null,
     host: shortHost((await $.process.run(['hostname'], { timeoutMs: 3_000 }).catch(() => null))?.stdout ?? ''),
     user: (isWin ? await $.env.get('USERNAME') : await $.env.get('USER')) ?? '', looks: new Map(),
   }
@@ -1304,19 +1306,48 @@ function takeHallMessages($: $, s: State): Message[] {
   return ms
 }
 
-/** Syncs with hall, ends the ids this session had before a /clear, and wakes an idle agent with what arrived. */
+function listenToHall($: $, s: State, h: Hall): void {
+  listen($, h, async () => hallCardOf(s, await $.clock.now()), () => wakeWithMessages($, s))
+}
+
+/** Tells hall what changed on the card, ends the ids this session had before a /clear, and offers waiting messages again. */
 async function hallTick($: $, s: State): Promise<void> {
   const h = s.hall
-  if (!h || !(await hallSync($, h, hallCardOf(s, await $.clock.now())))) return
-  for (const id of s.priorIds) await endSession($, h, id, 5_000)
-  if (!h.inbox.length || !(s.isInteractive || s.isRemoteSpawn) || !isAtRest(s.status)) return
-  // Taken out so nothing else shows them, but acked only once the prompt carrying them is in: the tick does not wait.
+  if (!h) return
+  const now = await $.clock.now()
+  const slept = s.hallTickAt !== null && now - s.hallTickAt > SLEPT_MS
+  s.hallTickAt = now
+  // The request that was open when the machine went to sleep may be dead without this side knowing.
+  if (slept) return listenToHall($, s, h)
+  // While hall is away the listener asks again, with this card.
+  if (h.lastError) return
+  const card = hallCardOf(s, now)
+  if ((h.ack.length || JSON.stringify(card) !== h.sentCard) && !(await hallSync($, h, card))) return
+  if (h.synced.has(s.sessionId)) for (const id of s.priorIds) await endSession($, h, id, 5_000)
+  await wakeWithMessages($, s)
+}
+
+/** Wakes this session with the messages that wait, if it is idle; a busy one takes them at its next step. */
+async function wakeWithMessages($: $, s: State): Promise<void> {
+  if (!s.hall?.inbox.length) return
+  // The tick's status can be 30 s old.
+  s.status = (await readRegistry($, s))?.find(r => r.sessionId === s.sessionId)?.status ?? s.status
+  if (isAtRest(s.status)) handOver($, s)
+}
+
+/** Submits the waiting messages as a prompt. They are taken out so nothing else shows them, but acked only once it is in. */
+function handOver($: $, s: State): void {
+  const h = s.hall
+  if (!h?.inbox.length || !(s.isInteractive || s.isRemoteSpawn)) return
   const ms = h.inbox.splice(0)
-  for (const m of ms) h.shown.add(m.id)
-  void $.prompt.submit({ text: messagesText(ms, h.person) }).then(
-    r => (r && typeof r === 'object' && 'drop' in r && r.drop ? unshow(h, ms) : h.ack.push(...ms.map(m => m.id))),
-    () => unshow(h, ms),
-  )
+  for (const m of ms) { h.shown.add(m.id); h.handing.add(m.id) }
+  const settle = (isIn: boolean) => {
+    for (const m of ms) h.handing.delete(m.id)
+    if (!isIn) return unshow(h, ms)
+    h.ack.push(...ms.map(m => m.id))
+    void $.clock.now().then(now => hallSync($, h, hallCardOf(s, now))).catch(() => {})
+  }
+  void $.prompt.submit({ text: messagesText(ms, h.person) }).then(r => settle(!(r && typeof r === 'object' && 'drop' in r && r.drop)), () => settle(false))
 }
 
 async function tick($: $, s: State): Promise<void> {
@@ -1378,6 +1409,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       S?.tick?.cancel()
+      if (S?.hall) hangUp(S.hall)
       isOff = false
       // Tools first, before any slow start-up work: a session that remote control connects to claude.ai
       // fixes its tool list early, and tools registered after that never reach the model.
@@ -1386,7 +1418,10 @@ export const register: Register = (on, options) => {
       if (hall) for (const t of HALL_TOOLS) await $.tool.register(t)
       const s = await start($, e.cwd, e.isInteractive !== false, hall)
       S = s
-      if (s.hall) void checkApi($, s.hall).then(() => hallTick($, s)).catch(() => {})
+      if (s.hall) {
+        void checkApi($, s.hall)
+        listenToHall($, s, s.hall)
+      }
       await $.command.register({ name: 'roster', description: 'Shows who else is working in this project and what is held on this machine; "/roster free <resource>" frees a stuck hold.' })
       s.tick = $.clock.every(TICK_MS, () => { void tick($, s).catch(() => {}) })
       await checkIgnored($, s)
@@ -1425,6 +1460,13 @@ export const register: Register = (on, options) => {
     const extra = [...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null)] : [])]
     const r = await next(extra.length ? { ...e, context: [...(e.context ?? []), ...extra] } : e)
     if (arrived.length && r && typeof r === 'object' && 'drop' in r && r.drop && s.hall) unshow(s.hall, arrived)
+    return r
+  }).catch(($, e, next) => next(e))
+
+  // A message that came during the turn's last step: there is no next step to show it at.
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    if (S && !e.agentId && e.reason !== 'aborted') handOver($, S)
     return r
   }).catch(($, e, next) => next(e))
 
@@ -1636,6 +1678,7 @@ export const register: Register = (on, options) => {
     if (s && e.reason !== 'clear') {
       S = null
       s.tick?.cancel()
+      if (s.hall) hangUp(s.hall)
       // The machine first: the exit's bound is short, and an idle waiter hears no other way.
       const ended = s.mholds.splice(0)
       const left = s.waiting.splice(0).map(w => w.resource)

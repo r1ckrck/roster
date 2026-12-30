@@ -1,4 +1,4 @@
-// hall api v1, from hall/src/types.ts@e3839c40130b
+// hall api v1, from hall/src/types.ts@5b63ed6105fc
 // Clients copy this file in, pinned. Keep the first line: its hash is what /v1/health calls "api".
 
 export type Harness = "claude-code" | "pi";
@@ -55,6 +55,22 @@ export type SyncResponse = {
   now: string;
   cards: Card[];
   gone: string[];
+  messages: Message[];
+};
+
+/** A session's open question, "anything for me?". `have`: messages it holds but has not shown yet, not to be sent again. */
+export type PollRequest = {
+  card: Card;
+  ack?: string[];
+  have?: string[];
+  /** Seconds to hold the request until something arrives, 45 at most; 0 or absent answers at once. */
+  wait?: number;
+};
+
+export type PollResponse = {
+  address: string;
+  person: string;
+  now: string;
   messages: Message[];
 };
 

@@ -1,11 +1,16 @@
 // hall: the shared directory and messages on homelab. Pure logic: no `$`, no I/O.
 import type { Card as RosterCard, Hold as RosterHold, Wait } from './core.ts'
-import type { Card, Candidate, Hold, Message, SendResponse, SyncResponse } from './hall-types.ts'
+import type { Card, Candidate, Hold, Message, PollResponse, SendResponse, SyncResponse } from './hall-types.ts'
 
 /** The api hash of hall-types.ts's first line; /v1/health's `api` must match it. */
-export const HALL_API = 'e3839c40130b'
+export const HALL_API = '5b63ed6105fc'
 export const HALL_HARNESS = 'claude-code'
 export const SYNC_TIMEOUT_MS = 5_000
+/** How long hall is asked to hold a poll open, its own maximum, and how long to wait for that answer. */
+export const HOLD_S = 45
+export const HOLD_TIMEOUT_MS = 55_000
+/** Two looks at the clock further apart than this, from a 30 s timer: the machine slept between them. */
+export const SLEPT_MS = 90_000
 export const END_TIMEOUT_MS = 700
 const MAX_BODY = 64 * 1024
 
@@ -50,15 +55,13 @@ export function hallCard(card: RosterCard, machine: { holds: RosterHold[]; waiti
   }
 }
 
-/** The directory as this session sees it, by session id. */
-export type View = Map<string, Card>
+/** The wait before asking hall again after `failures` failures in a row: 1 s, doubling to 30 s. */
+export const retryMs = (failures: number) => Math.min(30_000, 1_000 * 2 ** (failures - 1))
 
-/** A sync's answer applied to the view: a snapshot replaces it; `gone` entries end in `#<sessionId>`. */
-export function applySync(view: View, r: SyncResponse): View {
-  const next: View = r.snapshot ? new Map() : new Map(view)
-  for (const c of r.cards) next.set(c.sessionId, c)
-  for (const g of r.gone) next.delete(g.slice(g.lastIndexOf('#') + 1))
-  return next
+/** A hall from before /v1/poll: its sync's answer, read as a poll's. */
+export function fromSync(r: SyncResponse, sessionId: string): PollResponse {
+  const own = r.cards.find(c => c.sessionId === sessionId)
+  return { address: own?.address ?? '', person: own?.person ?? '', now: r.now, messages: r.messages }
 }
 
 /**

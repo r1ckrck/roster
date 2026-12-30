@@ -1,18 +1,17 @@
 // hall: the shared directory and messages on homelab. The calls; register.ts decides when.
 import type { EngineInterface } from 'claude-code'
 import {
-  END_TIMEOUT_MS, HALL_API, SYNC_TIMEOUT_MS, applySync, errorText, parseClient, renderCards, renderThread, routeOf, sendInput, sendText, unknownReply,
+  END_TIMEOUT_MS, HALL_API, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, fromSync, parseClient, renderCards, renderThread, retryMs, routeOf, sendInput,
+  sendText, unknownReply,
 } from './hall-core.ts'
-import { age } from './core.ts'
-import type { HallClient, Route, View } from './hall-core.ts'
-import type { Card, Health, Message, SendResponse, SyncResponse } from './hall-types.ts'
+import { TICK_MS, age } from './core.ts'
+import type { HallClient, Route } from './hall-core.ts'
+import type { Card, Health, Message, PollRequest, PollResponse, SendResponse, SyncResponse } from './hall-types.ts'
 
 type $ = EngineInterface
 
 export type Hall = {
   client: HallClient
-  cursor: string | null
-  view: View
   /** Returned by hall and not yet shown to the agent, oldest first. */
   inbox: Message[]
   /** Where an answer goes, by the id of each message this session was handed, read or sent. */
@@ -20,14 +19,20 @@ export type Hall = {
   /** Ids shown to the agent: acked at the next sync, and never shown twice. */
   shown: Set<string>
   ack: string[]
+  /** Ids in a prompt that has not started yet. */
+  handing: Set<string>
+  /** The request kept open at hall; aborted to end it. */
+  line: AbortController | null
+  /** The card hall last took, as sent. */
+  sentCard: string | null
   /** Session ids this session synced under; an earlier one (before a /clear) is ended once the new one syncs. */
   synced: Set<string>
   ended: Set<string>
-  /** This session's address and person, from its own card in a sync's answer. */
+  /** This session's address and person, as hall knows them. */
   address: string | null
   person: string | null
-  /** The sync under way, which a send waits for rather than racing. */
-  inflight: Promise<boolean> | null
+  /** The short sync under way, which a send waits for rather than racing. */
+  inflight: Promise<Asked> | null
   /** Why the last sync failed, as the agent reads it; null after a success. */
   lastError: string | null
   /** The first and the last failed sync since the last success, and whether the person was told. */
@@ -45,7 +50,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), routes: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null, api: null }
+  return { client, routes: new Map(), inbox: [], shown: new Set(), ack: [], handing: new Set(), line: null, sentCard: null, synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null, api: null }
 }
 
 /** The technical detail behind a plain line: the debug log alone, never the screen. */
@@ -53,16 +58,32 @@ function detail($: $, text: string): void {
   $.ui.log(text, { to: 'debug' })
 }
 
-async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
-  const r = await $.http.fetch(`${h.client.url}${path}`, {
+type Answer<T> = { status: number; data: T | null }
+
+function request(h: Hall, method: string, body: unknown, timeoutMs: number) {
+  return {
     method,
     headers: { Authorization: `Bearer ${h.client.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     timeoutMs,
-  })
-  let data: T | null = null
-  try { data = JSON.parse(r.text) as T } catch { data = null }
-  return { status: r.status, data }
+  }
+}
+
+function read<T>(status: number, text: string): Answer<T> {
+  try { return { status, data: JSON.parse(text) as T } } catch { return { status, data: null } }
+}
+
+async function call<T>($: $, h: Hall, method: string, path: string, body: unknown, timeoutMs: number): Promise<Answer<T>> {
+  const r = await $.http.fetch(`${h.client.url}${path}`, request(h, method, body, timeoutMs))
+  return read(r.status, r.text)
+}
+
+/** A call held open for long: as a stream, since a `claude -p` run waits for a pending fetch before it ends. */
+async function callHeld<T>($: $, h: Hall, path: string, body: unknown, signal: AbortSignal): Promise<Answer<T>> {
+  const stream = $.http.stream(`${h.client.url}${path}`, request(h, 'POST', body, HOLD_TIMEOUT_MS), { signal })
+  let text = ''
+  for await (const piece of stream) if ('text' in piece) text += piece.text
+  return read((await stream.result).status, text)
 }
 
 /** Says in the debug log when hall serves another api than the copied types. */
@@ -82,12 +103,12 @@ const MESSAGES_REFUSED = "Messages to and from your other devices and Pi agents 
 const MESSAGES_BACK = 'Messages to and from your other devices and Pi agents are getting through again.'
 
 /** A sync that failed: the detail goes to the debug log, and the person hears of it once, after OUTAGE_TELL_MS without a success. */
-async function failed($: $, h: Hall, why: string, cause: string, isKeyRefused = false): Promise<false> {
+async function failed($: $, h: Hall, why: string, cause: string, isKeyRefused = false): Promise<'failed'> {
   h.lastError = why
   detail($, `hall sync failed: ${cause}`)
   const now = await $.clock.now()
-  // Failures further apart than three ticks (a machine that slept between them) start a new outage.
-  if (h.lastDownAt !== null && now - h.lastDownAt > 90_000) h.downSince = null
+  // Failures with a sleep between them are two outages.
+  if (h.lastDownAt !== null && now - h.lastDownAt > SLEPT_MS) h.downSince = null
   h.lastDownAt = now
   h.downSince ??= now
   if (!h.isPersonTold && now - h.downSince >= OUTAGE_TELL_MS) {
@@ -95,7 +116,7 @@ async function failed($: $, h: Hall, why: string, cause: string, isKeyRefused = 
     h.isPersonTold = true
   }
   if (h.isPersonTold || !h.trouble?.isTold) h.trouble = { since: h.downSince, at: now, cause, isTold: h.isPersonTold }
-  return false
+  return 'failed'
 }
 
 /** One line for /roster on when messages last failed and why; null while nothing failed. */
@@ -107,44 +128,96 @@ export function troubleLine(h: Hall, now: number): string | null {
   return `Messages to and from your other devices and Pi agents ${what}. Detail: ${new Date(t.at).toISOString()}, ${t.cause}`
 }
 
-/** The tick's one call: this card and the acks in; changed cards and this session's messages out. False when it failed. */
-export function sync($: $, h: Hall, card: Card): Promise<boolean> {
-  h.inflight ??= syncNow($, h, card).finally(() => { h.inflight = null })
+/** What came of asking hall: `old` is a hall without polls, which answers at once whatever the wait. */
+type Asked = 'ok' | 'old' | 'failed'
+type Refusal = { error?: string; message?: string }
+
+/** A short call: this card and the acks in, this session's messages out. False when it failed. */
+export async function sync($: $, h: Hall, card: Card): Promise<boolean> {
+  return (await askNow($, h, card)) !== 'failed'
+}
+
+/** One short call at a time: whoever asks while one runs shares its answer. */
+function askNow($: $, h: Hall, card: Card): Promise<Asked> {
+  h.inflight ??= ask($, h, card, null).finally(() => { h.inflight = null })
   return h.inflight
 }
 
-async function syncNow($: $, h: Hall, card: Card): Promise<boolean> {
+/** Asks hall for this session's messages: at once, or with `hold` once one arrives or HOLD_S has passed. */
+async function ask($: $, h: Hall, card: Card, hold: AbortSignal | null): Promise<Asked> {
   const ack = h.ack.slice()
+  const body: PollRequest = { card, ack, have: [...h.inbox.map(m => m.id), ...h.handing], ...(hold ? { wait: HOLD_S } : {}) }
   try {
-    const { status, data } = await call<SyncResponse & { error?: string; message?: string }>(
-      $, h, 'POST', '/v1/sync', { card, cursor: h.cursor, ack }, SYNC_TIMEOUT_MS,
-    )
-    if (status !== 200 || !data?.cursor) {
-      const why = `${status}${data?.error ? ` ${data.error}` : ''}${data?.message ? `: ${data.message}` : ''}`
-      return failed($, h, `hall refused (${why})`, why, status === 401)
+    let { status, data } = hold
+      ? await callHeld<PollResponse & Refusal>($, h, '/v1/poll', body, hold)
+      : await call<PollResponse & Refusal>($, h, 'POST', '/v1/poll', body, SYNC_TIMEOUT_MS)
+    const isOld = status === 404 && data?.error === 'not_found'
+    if (isOld) {
+      const old = await call<SyncResponse & Refusal>($, h, 'POST', '/v1/sync', { card, cursor: null, ack }, SYNC_TIMEOUT_MS)
+      status = old.status
+      data = old.status === 200 && old.data ? fromSync(old.data, card.sessionId) : (old.data as Refusal as PollResponse & Refusal)
     }
+    if (hold?.aborted) return 'failed'
+    if (status !== 200 || !data?.messages) {
+      const why = `${status}${data?.error ? ` ${data.error}` : ''}${data?.message ? `: ${data.message}` : ''}`
+      return await failed($, h, `hall refused (${why})`, why, status === 401)
+    }
+    h.sentCard = JSON.stringify(card)
     h.ack = h.ack.filter(id => !ack.includes(id))
-    h.cursor = data.cursor
-    h.view = applySync(h.view, data)
-    const own = h.view.get(card.sessionId)
-    h.address = own?.address ?? h.address
-    h.person = own?.person ?? h.person
+    h.address = data.address || h.address
+    h.person = data.person || h.person
+    h.synced.add(card.sessionId)
     for (const m of data.messages) {
       h.routes.set(m.id, routeOf(m, id => h.synced.has(id)))
       // Shown already, yet back: hall missed the ack (sent under an id before a /clear). Ack it again.
-      if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id) }
+      if (h.shown.has(m.id)) { if (!h.ack.includes(m.id) && !h.handing.has(m.id)) h.ack.push(m.id) }
       else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m)
     }
-    h.synced.add(card.sessionId)
     h.lastError = null
     if (h.isPersonTold) $.ui.log(MESSAGES_BACK)
     h.downSince = null
     h.lastDownAt = null
     h.isPersonTold = false
-    return true
+    return isOld ? 'old' : 'ok'
   } catch (err) {
-    return failed($, h, 'hall did not answer', String(err))
+    if (hold?.aborted) return 'failed'
+    return await failed($, h, 'hall did not answer', String(err))
   }
+}
+
+/** Ends the request kept open at hall. */
+export function hangUp(h: Hall): void {
+  h.line?.abort()
+  h.line = null
+}
+
+/**
+ * Keeps one request open at hall until `hangUp`, so a message reaches this session the moment it is sent:
+ * `arrived` runs after each answer. A failure is retried with a growing wait, first by a short call, so a
+ * hall that can't be reached is known within seconds.
+ */
+export function listen($: $, h: Hall, cardNow: () => Promise<Card>, arrived: () => Promise<void>): void {
+  hangUp(h)
+  const line = new AbortController()
+  h.line = line
+  void (async () => {
+    let isUp = false
+    let failures = 0
+    while (!line.signal.aborted) {
+      const [askedAt, card] = [await $.clock.now(), await cardNow()]
+      // Acks go by a short call: one held open would tell this side only at its end that they arrived.
+      const hold: AbortSignal | null = isUp && !h.ack.length ? line.signal : null
+      const known = h.routes.size
+      const r: Asked = await (hold ? ask($, h, card, hold) : askNow($, h, card))
+      if (line.signal.aborted) return
+      isUp = r === 'ok'
+      failures = r === 'failed' ? failures + 1 : 0
+      if (r !== 'failed') await arrived()
+      if (!isUp) await $.clock.sleep(r === 'old' ? TICK_MS : retryMs(failures), { signal: line.signal })
+      // Answered early with nothing new, as when a /clear ended the id it was held for: never ask in a tight loop.
+      else if (hold && h.routes.size === known && (await $.clock.now()) - askedAt < 1_000) await $.clock.sleep(1_000, { signal: line.signal })
+    }
+  })().catch(err => { if (!line.signal.aborted) detail($, `listening to hall stopped: ${String(err)}`) })
 }
 
 /** Marks messages as shown to the agent: they are acked at the next sync. */
@@ -163,7 +236,7 @@ export function unshow(h: Hall, ms: readonly Message[]): void {
   h.inbox.unshift(...ms.filter(m => !h.inbox.some(x => x.id === m.id)))
 }
 
-/** Ends a session at hall; best effort, since a session that stops syncing drops out after 120 s anyway. */
+/** Ends a session at hall; best effort, since hall misses a session whose request has closed within seconds anyway. */
 export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = END_TIMEOUT_MS): Promise<void> {
   if (h.ended.has(sessionId)) return
   h.ended.add(sessionId)

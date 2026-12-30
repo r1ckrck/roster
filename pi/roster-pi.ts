@@ -6,9 +6,9 @@ import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, isLockStale, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
-import { END_TIMEOUT_MS, SYNC_TIMEOUT_MS, applySync, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
-import type { HallClient, Route, View } from "./lib/hall-core.ts";
-import type { Card, Message, SendResponse, SyncResponse } from "./lib/hall-types.ts";
+import { END_TIMEOUT_MS, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, fromSync, messagesText, parseClient, projectOf, renderCards, renderThread, retryMs, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
+import type { HallClient, Route } from "./lib/hall-core.ts";
+import type { Card, Message, PollRequest, PollResponse, SendResponse, SyncResponse } from "./lib/hall-types.ts";
 
 export { TICK_MS };
 /** A body longer than this (about 2K tokens) goes to the spill folder, with its first lines and a pointer. */
@@ -53,6 +53,9 @@ function pidAlive(pid: number): boolean | null {
 
 const nodeEnv: Env = { get: n => process.env[n], now: () => Date.now(), fetch: (...a) => fetch(...a), uuid: () => crypto.randomUUID(), pidAlive };
 
+/** What came of asking hall; `old`: a hall without polls. */
+type Asked = "ok" | "old" | "failed";
+
 type State = {
 	ctx: Ctx;
 	sessionId: string;
@@ -67,7 +70,23 @@ type State = {
 	looks: Map<string, { mtimeMs: number; at: number }>;
 	/** Driven by baton (BATON_TASK): no hall tools, no message turns. */
 	isDriven: boolean;
-	hall: { client: HallClient; cursor: string | null; view: View; routes: Map<string, Route>; inbox: Message[]; shown: Set<string>; ack: string[]; person: string | null; synced: boolean; inflight: Promise<boolean> | null } | null;
+	hall: {
+		client: HallClient;
+		routes: Map<string, Route>;
+		inbox: Message[];
+		shown: Set<string>;
+		ack: string[];
+		person: string | null;
+		synced: boolean;
+		/** The short sync under way. */
+		inflight: Promise<Asked> | null;
+		/** The request kept open at hall; aborted to end it. */
+		line: AbortController | null;
+		/** Whether the last call got through, and the card it carried. */
+		isUp: boolean;
+		sentCard: string | null;
+		lookedAt: number;
+	} | null;
 	timer: ReturnType<typeof setInterval> | null;
 };
 
@@ -167,13 +186,13 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 
 	// ---------- hall ----------
 
-	async function call<T>(st: State, method: string, path: string, body: unknown, timeoutMs: number): Promise<{ status: number; data: T | null }> {
+	async function call<T>(st: State, method: string, path: string, body: unknown, timeoutMs: number, signal?: AbortSignal): Promise<{ status: number; data: T | null }> {
 		const h = st.hall!;
 		const r = await env.fetch(`${h.client.url}${path}`, {
 			method,
 			headers: { Authorization: `Bearer ${h.client.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
 			...(body === undefined ? {} : { body: JSON.stringify(body) }),
-			signal: AbortSignal.timeout(timeoutMs),
+			signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
 		});
 		let data: T | null = null;
 		try { data = JSON.parse(await r.text()) as T; } catch { data = null; }
@@ -194,30 +213,78 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		};
 	}
 
-	function sync(st: State): Promise<boolean> {
-		const h = st.hall;
-		if (!h) return Promise.resolve(false);
-		h.inflight ??= (async () => {
-			const ack = h.ack.slice();
-			try {
-				const { status, data } = await call<SyncResponse>(st, "POST", "/v1/sync", { card: card(st), cursor: h.cursor, ack }, SYNC_TIMEOUT_MS);
-				if (status !== 200 || !data?.cursor) return false;
-				h.ack = h.ack.filter(id => !ack.includes(id));
-				h.cursor = data.cursor;
-				h.view = applySync(h.view, data);
-				h.person = h.view.get(st.sessionId)?.person ?? h.person;
-				for (const m of data.messages) {
-					h.routes.set(m.id, routeOf(m, x => x === st.sessionId));
-					if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id); }
-					else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m);
-				}
-				h.synced = true;
-				return true;
-			} catch {
-				return false;
-			}
-		})().finally(() => { h.inflight = null; });
+	/** A short call: the card and the acks in, this session's messages out. False when it failed. */
+	async function sync(st: State): Promise<boolean> {
+		return !!st.hall && (await askNow(st)) !== "failed";
+	}
+
+	/** One short call at a time: whoever asks while one runs shares its answer. */
+	function askNow(st: State): Promise<Asked> {
+		const h = st.hall!;
+		h.inflight ??= ask(st, null).finally(() => { h.inflight = null; });
 		return h.inflight;
+	}
+
+	/** Asks hall for this session's messages: at once, or with `hold` once one arrives or HOLD_S has passed. */
+	async function ask(st: State, hold: AbortSignal | null): Promise<Asked> {
+		const h = st.hall!;
+		const ack = h.ack.slice();
+		const mine = card(st);
+		const body: PollRequest = { card: mine, ack, have: h.inbox.map(m => m.id), ...(hold ? { wait: HOLD_S } : {}) };
+		try {
+			let { status, data } = await call<PollResponse & { error?: string }>(st, "POST", "/v1/poll", body, hold ? HOLD_TIMEOUT_MS : SYNC_TIMEOUT_MS, hold ?? undefined);
+			const isOld = status === 404 && data?.error === "not_found";
+			if (isOld) {
+				const old = await call<SyncResponse>(st, "POST", "/v1/sync", { card: mine, cursor: null, ack }, SYNC_TIMEOUT_MS);
+				status = old.status;
+				data = old.status === 200 && old.data ? fromSync(old.data, st.sessionId) : null;
+			}
+			h.isUp = status === 200 && !!data?.messages;
+			if (!h.isUp) return "failed";
+			h.ack = h.ack.filter(id => !ack.includes(id));
+			h.sentCard = JSON.stringify(mine);
+			h.person = data!.person || h.person;
+			for (const m of data!.messages) {
+				h.routes.set(m.id, routeOf(m, x => x === st.sessionId));
+				if (h.shown.has(m.id)) { if (!h.ack.includes(m.id)) h.ack.push(m.id); }
+				else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m);
+			}
+			h.synced = true;
+			return isOld ? "old" : "ok";
+		} catch {
+			if (!hold?.aborted) h.isUp = false;
+			return "failed";
+		}
+	}
+
+	/** Resolves after `ms`, or at once when `signal` aborts; it never keeps Pi running. */
+	const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
+		const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+		const timer = setTimeout(done, ms);
+		timer.unref?.();
+		signal.addEventListener("abort", done);
+	});
+
+	/** Keeps one request open at hall until its line is aborted, so a message arrives the moment it is sent. */
+	async function listen(st: State): Promise<void> {
+		const h = st.hall!;
+		h.line?.abort();
+		const line = h.line = new AbortController();
+		let canHold = false;
+		let failures = 0;
+		while (!line.signal.aborted) {
+			// Acks go by a short call: one held open would tell this side only at its end that they arrived.
+			const hold: AbortSignal | null = canHold && !h.ack.length ? line.signal : null;
+			const [askedAt, known] = [env.now(), h.routes.size];
+			const r: Asked = await (hold ? ask(st, hold) : askNow(st));
+			if (line.signal.aborted) return;
+			canHold = r === "ok";
+			failures = r === "failed" ? failures + 1 : 0;
+			if (r !== "failed") deliver(st);
+			if (!canHold) await pause(r === "old" ? TICK_MS : retryMs(failures), line.signal);
+			// Answered early with nothing new: never ask in a tight loop.
+			else if (hold && h.routes.size === known && env.now() - askedAt < 1_000) await pause(1_000, line.signal);
+		}
 	}
 
 	/** A long body goes to the session's spill folder; the agent gets its first lines and where the rest is. */
@@ -258,13 +325,23 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 
 	async function tick(st: State): Promise<void> {
 		refreshClaims(st);
-		if (st.hall && (await sync(st))) deliver(st);
+		const h = st.hall;
+		if (!h) return;
+		const now = env.now();
+		const slept = now - h.lookedAt > SLEPT_MS;
+		h.lookedAt = now;
+		// The request that was open when the machine went to sleep may be dead without this side knowing.
+		if (slept) { void listen(st); return; }
+		// While hall is away the listener asks again, with the card as it is then.
+		if (h.isUp && (h.ack.length || JSON.stringify(card(st)) !== h.sentCard)) await sync(st);
+		deliver(st);
 	}
 
 	// ---------- events ----------
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (s?.timer) clearInterval(s.timer);
+		s?.hall?.line?.abort();
 		s = null;
 		// Headless runs and subagents exit when their prompt is done: no sync, no holds.
 		if (env.get("PI_SUBAGENT_DEPTH") || (ctx.mode !== "tui" && ctx.mode !== "rpc")) {
@@ -286,12 +363,12 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 			ctx, sessionId, root, config, lockDir, claims: new Map(), looks: new Map(), timer: null,
 			name: pi.getSessionName?.() ?? ctx.sessionManager.getSessionName?.() ?? `${basename(root)}-${sessionId.slice(0, 4)}`,
 			startedAt: iso(env.now()),
-			hall: client ? { client, cursor: null, view: new Map(), routes: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null } : null,
+			hall: client ? { client, routes: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null, line: null, isUp: false, sentCard: null, lookedAt: env.now() } : null,
 		};
 		s = st;
 		st.timer = setInterval(() => { void tick(st); }, TICK_MS);
 		st.timer.unref?.();
-		void tick(st);
+		if (st.hall) void listen(st);
 	});
 
 	pi.on("agent_settled", async () => { if (s) deliver(s); });
@@ -330,6 +407,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		s = null;
 		if (!st) return;
 		if (st.timer) clearInterval(st.timer);
+		st.hall?.line?.abort();
 		for (const resource of [...st.claims.keys()]) release(st, resource);
 		if (st.hall?.synced) await call(st, "POST", "/v1/end", { sessionId: st.sessionId }, END_TIMEOUT_MS).catch(() => {});
 	});

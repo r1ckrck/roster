@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { applySync, errorText, hallCard, messageText, parseClient, projectOf, routeOf, sendInput, sendText } from '../hooks/hall-core.ts'
+import { errorText, fromSync, hallCard, messageText, parseClient, projectOf, retryMs, routeOf, sendInput, sendText } from '../hooks/hall-core.ts'
 import type { Card as RosterCard, Hold } from '../hooks/core.ts'
 import type { Card, Message } from '../hooks/hall-types.ts'
 
@@ -33,12 +33,14 @@ describe('hall', () => {
     expect(projectOf('C:/Projects/roster/')).toBe('roster')
   })
 
-  test('a sync adds changed cards, drops gone ones, and a snapshot replaces the view', () => {
-    const at = (sessionId: string): Card => ({ ...hallCard(card({ sessionId }), { holds: [], waiting: [] }), address: `a/b/c/${sessionId}` })
-    const base = applySync(new Map(), { cursor: '1', snapshot: true, now: '', cards: [at('x'), at('y')], gone: [], messages: [] })
-    const next = applySync(base, { cursor: '2', snapshot: false, now: '', cards: [at('z')], gone: ['a/b/c/x#x'], messages: [] })
-    expect([...next.keys()].sort()).toEqual(['y', 'z'])
-    expect([...applySync(next, { cursor: '3', snapshot: true, now: '', cards: [at('q')], gone: [], messages: [] }).keys()]).toEqual(['q'])
+  test('the wait before asking hall again doubles from 1 s to 30 s', () => {
+    expect([1, 2, 3, 4, 5, 6, 60].map(retryMs)).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+  })
+
+  test('an older hall\'s sync reads as a poll: this session\'s own address and person, and the messages', () => {
+    const at = (sessionId: string): Card => ({ ...hallCard(card({ sessionId }), { holds: [], waiting: [] }), address: `a/b/c/${sessionId}`, person: 'a' })
+    const r = fromSync({ cursor: '1', snapshot: true, now: 'n', cards: [at('x'), at('y')], gone: [], messages: [message()] }, 'y')
+    expect(r).toEqual({ address: 'a/b/c/y', person: 'a', now: 'n', messages: [message()] })
   })
 
   test('a delivered message names whose agent sent it, indents the body, and says how to reply', () => {
