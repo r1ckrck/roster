@@ -62,17 +62,18 @@ export function applySync(view: View, r: SyncResponse): View {
 }
 
 /**
- * How a hall message reaches the agent: a fixed first line naming the sender and its machine, with its
- * person only when that is not this session's (the trust rule turns on it: hall stamps it from the
- * sender's token), then the body indented two spaces, so no body line can pass for a header or the reply line.
+ * How a hall message reaches the agent: a fixed first line naming the sender and its machine, whether it is
+ * a Pi agent, and its person only when that is not this session's (the trust rule turns on it: hall
+ * stamps both from the sender's token), then the body indented two spaces, so no body line can pass for a header or the reply line.
  * The reply line names the message alone: the send tool knows who sent it (`Route`).
  */
 export function messageText(m: Message, myPerson: string | null): string {
   const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
   const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
+  const pi = m.from.harness === 'pi' ? ' · Pi' : ''
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
-    `[message from ${name} on ${m.from.device}${whose}${kind}]`,
+    `[message from ${name} on ${m.from.device}${whose}${pi}${kind}]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
     `[to reply: message ${m.id}]`,
   ].join('\n')

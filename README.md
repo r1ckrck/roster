@@ -172,10 +172,10 @@ When no sync has got through for 10 minutes, the session says so in one line, an
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
 | `mcp__roster__thread` | `thread`, the id of a message in it | Every message in the thread, oldest first. |
 
-**Delivery.** A message reaches the agent with a fixed first line naming the sender and its machine. Whose agent it is shows only when it is another person's, from the person hall stamps from the sender's token, which the sender can't set. The body is indented two spaces, so no line of it can pass for a header:
+**Delivery.** A message reaches the agent with a fixed first line naming the sender and its machine. ` · Pi` marks a Pi agent, and whose agent it is shows only when it is another person's; hall stamps both from the sender's token, so the sender can't set them. The body is indented two spaces, so no line of it can pass for a header:
 
 ```
-[message from scribe on neha-mac · neha's agent]
+[message from scribe on neha-mac · neha's agent · Pi]
   Draft is ready.
 [to reply: message m-1]
 ```
