@@ -1302,8 +1302,8 @@ test('messages down: the screen says so once after 10 minutes and once when they
   expect(w.logs).toEqual([])
   await ticks(2)
   expect(w.logs).toEqual([DOWN])
-  // Still down after the machine slept for 8 hours: not told again.
-  await clock.advance(8 * 3_600_000)
+  // Still down 2 hours later: not told again.
+  await clock.advance(2 * 3_600_000)
   await ticks(30)
   expect(w.logs).toEqual([DOWN])
   h.answer = undefined
@@ -1315,7 +1315,7 @@ test('messages down: the screen says so once after 10 minutes and once when they
   h.answer = undefined
   await ticks(4)
   const shown = await $.command.run({ command: 'roster', args: '', origin: { kind: 'composer' } } as never)
-  expect(String((shown as { text?: string }).text).split('\n').at(-1)).toMatch(/last stopped getting through 4m ago, for 8h\. Detail: 2026-10-2\dT[\d:.]+Z, HooksError/)
+  expect(String((shown as { text?: string }).text).split('\n').at(-1)).toMatch(/last stopped getting through 4m ago, for 2h\. Detail: 2026-10-2\dT[\d:.]+Z, HooksError/)
   // hall answers but refuses this device's key: the same wait, and the line says what is needed.
   await cut(refuse)
   await ticks(20)

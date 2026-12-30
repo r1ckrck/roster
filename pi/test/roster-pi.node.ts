@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { createRosterPi } from "../roster-pi.ts";
 import type { Ctx, Env, Pi } from "../roster-pi.ts";
 
-const here = new URL(".", import.meta.url).pathname;
+const here = import.meta.dirname;
 const fakeType = {
 	Object: (p: Record<string, unknown>) => ({ type: "object", properties: p }),
 	String: () => ({ type: "string" }),
