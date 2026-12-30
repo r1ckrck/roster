@@ -3,6 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import {
   END_TIMEOUT_MS, HALL_API, SYNC_TIMEOUT_MS, applySync, errorText, parseClient, renderCards, renderThread, sendInput, sendText,
 } from './hall-core.ts'
+import { age } from './core.ts'
 import type { HallClient, View } from './hall-core.ts'
 import type { Card, Health, Message, SendResponse, SyncResponse } from './hall-types.ts'
 
@@ -33,6 +34,8 @@ export type Hall = {
   downSince: number | null
   lastDownAt: number | null
   isPersonTold: boolean
+  /** The last failure, for /roster: one the person was told of is replaced only by another such. */
+  trouble: { since: number; at: number; cause: string; isTold: boolean } | null
   /** The api /v1/health reported at start, null until it answers. */
   api: string | null
 }
@@ -42,7 +45,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, api: null }
+  return { client, cursor: null, view: new Map(), threads: new Map(), inbox: [], shown: new Set(), ack: [], synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null, api: null }
 }
 
 /** The technical detail behind a plain line: the debug log alone, never the screen. */
@@ -91,7 +94,17 @@ async function failed($: $, h: Hall, why: string, cause: string, isKeyRefused = 
     $.ui.log(isKeyRefused ? MESSAGES_REFUSED : MESSAGES_DOWN)
     h.isPersonTold = true
   }
+  if (h.isPersonTold || !h.trouble?.isTold) h.trouble = { since: h.downSince, at: now, cause, isTold: h.isPersonTold }
   return false
+}
+
+/** One line for /roster on when messages last failed and why; null while nothing failed. */
+export function troubleLine(h: Hall, now: number): string | null {
+  const t = h.trouble
+  if (!t) return null
+  const isNow = h.lastError !== null && t.at === h.lastDownAt
+  const what = isNow ? `haven't been getting through for ${age(now - t.since)}` : `last stopped getting through ${age(now - t.at)} ago, for ${age(t.at - t.since)}`
+  return `Messages to and from your other devices and Pi agents ${what}. Detail: ${new Date(t.at).toISOString()}, ${t.cause}`
 }
 
 /** The tick's one call: this card and the acks in; changed cards and this session's messages out. False when it failed. */

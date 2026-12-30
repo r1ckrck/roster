@@ -162,7 +162,7 @@ With no file, roster makes no network call, and the three tools below don't exis
 
 Each session syncs every 30 s: it sends its card (the project card with its machine holds and place in line beside it) and gets back the cards that changed and its messages. A session that stops syncing is offline after 120 s; closing one tells hall at once.
 
-When no sync has got through for 10 minutes, the session says so in one line, and in one more once messages get through again. Shorter dropouts show nothing: messages sent to the session wait at hall. Each failed call's cause goes to Claude Code's debug log, which a session writes only when started with `claude --debug` (or `--debug-file <path>`), or from the moment you run `/debug` in it; roster's lines there carry `[roster]`.
+When no sync has got through for 10 minutes, the session says so in one line, and in one more once messages get through again. Shorter dropouts show nothing: messages sent to the session wait at hall. Each failed call's cause goes to Claude Code's debug log, which a session writes only when started with `claude --debug` (or `--debug-file <path>`), or from the moment you run `/debug` in it; roster's lines there carry `[roster]`. `/roster` ends with one line on when messages last failed, for how long and why, as long as the session has not been closed or reloaded since; an outage the session told you of is not replaced by a shorter dropout.
 
 **Tools.** roster-pi ([`pi/`](pi/)) gives Pi agents the same three, with the same arguments and results, named `hall_send`, `hall_list` and `hall_thread`:
 

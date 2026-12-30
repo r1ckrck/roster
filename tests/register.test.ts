@@ -1283,6 +1283,13 @@ test('messages down: the screen says so once after 10 minutes and once when they
   h.answer = undefined
   await ticks(2)
   expect(w.logs).toEqual([DOWN, BACK])
+  // A short dropout later doesn't replace the outage the person was told of.
+  h.answer = drop
+  await ticks(2)
+  h.answer = undefined
+  await ticks(4)
+  const shown = await $.command.run({ command: 'roster', args: '', origin: { kind: 'composer' } } as never)
+  expect(String((shown as { text?: string }).text).split('\n').at(-1)).toMatch(/last stopped getting through 4m ago, for 8h\. Detail: 2026-10-2\dT[\d:.]+Z, HooksError/)
   // hall answers but refuses this device's key: the same wait, and the line says what is needed.
   h.answer = refuse
   await ticks(20)

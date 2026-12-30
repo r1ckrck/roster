@@ -9,7 +9,7 @@ import {
   shorten, snapshot, wakeText,
 } from './core.ts'
 import { hallCard, messagesText } from './hall-core.ts'
-import { checkApi, endSession, list as hallList, markShown, openHall, send as hallSend, sync as hallSync, thread as hallThread, unshow } from './hall.ts'
+import { checkApi, endSession, list as hallList, markShown, openHall, send as hallSend, sync as hallSync, thread as hallThread, troubleLine, unshow } from './hall.ts'
 import type { Hall } from './hall.ts'
 import type { Message } from './hall-types.ts'
 import type {
@@ -1455,7 +1455,9 @@ export const register: Register = (on, options) => {
         if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return { text: 'Only the person can free a hold, by typing /roster free.' }
         return { text: await freeResource($, s, resource ?? '') }
       }
-      return { text: await board($, s) }
+      const trouble = s.hall ? troubleLine(s.hall, await $.clock.now()) : null
+      // The screen puts roster's name in front of a command's answer.
+      return { text: [(await board($, s)).replace(/^roster · /, ''), ...(trouble ? [trouble] : [])].join('\n') }
     } catch (err) {
       $.ui.log(`/roster failed: ${String(err)}`, { to: 'debug' })
       return { text: "That didn't work. Try it again." }
