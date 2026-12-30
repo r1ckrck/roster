@@ -68,9 +68,9 @@ export function fromSync(r: SyncResponse, sessionId: string): PollResponse {
  * How a hall message reaches the agent: a fixed first line naming the sender and its machine, whether it is
  * a Pi agent, and its person only when that is not this session's (the trust rule turns on it: hall
  * stamps both from the sender's token), then the body indented two spaces, so no body line can pass for a header or the reply line.
- * The reply line names the message alone: the send tool knows who sent it (`Route`).
+ * The reply line names this client's send tool and the message: the tool knows who sent it (`Route`).
  */
-export function messageText(m: Message, myPerson: string | null): string {
+export function messageText(m: Message, myPerson: string | null, sendTool: string): string {
   const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
   const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
   const pi = m.from.harness === 'pi' ? ' · Pi' : ''
@@ -78,11 +78,12 @@ export function messageText(m: Message, myPerson: string | null): string {
   return [
     `[message from ${name} on ${m.from.device}${whose}${pi}${kind}]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
-    `[to reply: message ${m.id}]`,
+    `[to reply: ${sendTool}, replyTo ${m.id}]`,
   ].join('\n')
 }
 
-export const messagesText = (ms: readonly Message[], myPerson: string | null) => ms.map(m => messageText(m, myPerson)).join('\n\n')
+export const messagesText = (ms: readonly Message[], myPerson: string | null, sendTool: string) =>
+  ms.map(m => messageText(m, myPerson, sendTool)).join('\n\n')
 
 /** Where an answer to a message goes: its thread, and the other side's address and session. */
 export type Route = { thread: string; to: string; toSession: string | null }

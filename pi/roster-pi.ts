@@ -316,7 +316,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		if (!h?.inbox.length || !st.ctx.isIdle() || st.isDriven) return;
 		const ms = h.inbox.splice(0);
 		pi.sendMessage(
-			{ customType: "hall", content: messagesText(ms.map(m => spill(st, m)), h.person), display: true },
+			{ customType: "hall", content: messagesText(ms.map(m => spill(st, m)), h.person, SEND_TOOL), display: true },
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
 		for (const m of ms) { h.shown.add(m.id); h.ack.push(m.id); }

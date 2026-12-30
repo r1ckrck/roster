@@ -828,7 +828,7 @@ function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: stri
   if (r.deny !== undefined || e.agentId) return extra.length && e.agentId ? { ...r, context: [...(r.context ?? []), extra.join('\n')] } : r
   const queued = drainAll(s)
   const arrived = takeHallMessages($, s)
-  const lines = [...extra, ...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null)] : [])]
+  const lines = [...extra, ...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null, SEND_TOOL)] : [])]
   return lines.length ? { ...r, context: [...(r.context ?? []), lines.join('\n')] } : r
 }
 
@@ -1146,6 +1146,9 @@ const TOOLS = [
   },
 ]
 
+/** The send tool as a message's reply line names it: server and tool. */
+const SEND_TOOL = 'roster send'
+
 /** Registered only where hall is set up, so a device without it pays nothing for them. */
 const HALL_TOOLS = [
   {
@@ -1363,7 +1366,7 @@ function handOver($: $, s: State): void {
     h.ack.push(...ms.map(m => m.id))
     void $.clock.now().then(now => hallSync($, h, hallCardOf(s, now))).catch(() => {})
   }
-  void $.prompt.submit({ text: messagesText(ms, h.person) }).then(r => settle(!(r && typeof r === 'object' && 'drop' in r && r.drop)), () => settle(false))
+  void $.prompt.submit({ text: messagesText(ms, h.person, SEND_TOOL) }).then(r => settle(!(r && typeof r === 'object' && 'drop' in r && r.drop)), () => settle(false))
 }
 
 async function tick($: $, s: State): Promise<void> {
@@ -1473,7 +1476,7 @@ export const register: Register = (on, options) => {
     }
     const queued = drainAll(s)
     const arrived = e.origin.kind === 'plugin' || e.command ? [] : takeHallMessages($, s)
-    const extra = [...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null)] : [])]
+    const extra = [...(queued ? [queued] : []), ...(arrived.length ? [messagesText(arrived, s.hall?.person ?? null, SEND_TOOL)] : [])]
     const r = await next(extra.length ? { ...e, context: [...(e.context ?? []), ...extra] } : e)
     if (arrived.length && r && typeof r === 'object' && 'drop' in r && r.drop && s.hall) unshow(s.hall, arrived)
     return r

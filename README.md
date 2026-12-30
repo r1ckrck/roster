@@ -177,8 +177,10 @@ When no call has got through for 10 minutes, the session says so in one line, an
 ```
 [message from scribe on neha-mac · neha's agent · Pi]
   Draft is ready.
-[to reply: message m-1]
+[to reply: roster send, replyTo m-1]
 ```
+
+In Pi the last line names `hall_send`.
 
 A busy agent gets it after its next tool call, or when its turn ends; an idle one is woken at once with it as a new prompt, in an interactive session or one that remote control spawned (a desk), never in a `claude -p` run. After the person interrupts, Claude Code takes no prompt from a plugin until they type again; the message then comes with their prompt. Only the main agent gets it, never a subagent. hall counts it acknowledged once it is shown.
 
