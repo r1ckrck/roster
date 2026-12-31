@@ -1263,7 +1263,7 @@ function fakeHall(on: On): FakeHall {
 
 const hallMessage = (id: string, body: string) => ({
   id, thread: id, replyTo: null, kind: null, to: 'r1ckrck/r1ckrck-mbp/proj/agent-me', toSession: null, fallThrough: false,
-  from: { address: 'neha/neha-mac/notes/scribe', sessionId: 'n-9', person: 'neha', device: 'neha-mac', harness: 'pi' },
+  from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'pi' },
   body, state: 'delivered', sentAt: '', deliveredAt: null, ackedAt: null,
 })
 
@@ -1363,7 +1363,7 @@ test('a hall message reaches a busy agent at its next tool call, labelled, once,
   expect(synced.holds.map((x: { scope: string; resource: string }) => `${x.scope}:${x.resource}`)).toContain('machine:ram')
   const r = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
   const text = (r.context ?? []).join('\n')
-  expect(text).toContain("[message from scribe on neha-mac · neha's agent · Pi]\n  Draft is ready.\n[to reply: roster send, replyTo m-1]")
+  expect(text).toContain("[message from scribe on sam-laptop · sam's agent · Pi]\n  Draft is ready.\n[to reply: roster send, replyTo m-1]")
   await clock.advance(30_000)
   expect(h.acked).toEqual(['m-1'])
   const again = await $.tool.call({ tool: 'Read', file_path: native(`${ROOT}/x.ts`) })
@@ -1438,14 +1438,14 @@ test('a reply needs only the message id and a body; one this session was not han
   await clock.advance(30_000)
   const send = async (input: Record<string, unknown>) => String((await $.tool.call({ tool: 'mcp__roster__send', ...input } as never)).result)
   const sends = () => h.calls.filter(c => c.path === '/v1/messages').map(c => c.body)
-  const scribe = { to: 'neha/neha-mac/notes/scribe', toSession: 'n-9', fallThrough: true }
-  expect(await send({ replyTo: 'm-5', body: 'Thanks.' })).toBe('Sent to scribe on neha-mac.')
+  const scribe = { to: 'sam/sam-laptop/notes/scribe', toSession: 'n-9', fallThrough: true }
+  expect(await send({ replyTo: 'm-5', body: 'Thanks.' })).toBe('Sent to scribe on sam-laptop.')
   expect(sends()[0]).toEqual(expect.objectContaining({ ...scribe, replyTo: 'm-5', thread: 't-5', body: 'Thanks.' }))
-  expect(await send({ replyTo: 'm-old', body: 'Late.' })).toBe('Sent to scribe on neha-mac.')
+  expect(await send({ replyTo: 'm-old', body: 'Late.' })).toBe('Sent to scribe on sam-laptop.')
   expect(sends()[1]).toEqual(expect.objectContaining({ ...scribe, replyTo: 'm-old', thread: 't-old' }))
   // Copied in full, as an older roster's reply line asks: taken as given, with no lookup.
-  await send({ to: 'neha/neha-mac/notes/other', toSession: 'n-1', replyTo: 'm-x', body: 'Hi.' })
-  expect(sends()[2]).toEqual(expect.objectContaining({ to: 'neha/neha-mac/notes/other', toSession: 'n-1', replyTo: 'm-x' }))
+  await send({ to: 'sam/sam-laptop/notes/other', toSession: 'n-1', replyTo: 'm-x', body: 'Hi.' })
+  expect(sends()[2]).toEqual(expect.objectContaining({ to: 'sam/sam-laptop/notes/other', toSession: 'n-1', replyTo: 'm-x' }))
   expect(h.calls.filter(c => c.path.startsWith('/v1/messages/')).map(c => c.path)).toEqual(['/v1/messages/m-old'])
   // hall doesn't know it either: one line on what to give, nothing sent.
   expect(await send({ replyTo: 'm-gone', body: 'Hello?' })).toContain('message m-gone is not known. Give to as well')

@@ -71,12 +71,12 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 			hall.calls.push({ path, body });
 			if (hall.isAway) throw new TypeError("fetch failed");
 			const reply = (status: number, b: unknown) => new Response(JSON.stringify(b), { status });
-			const address = `neha/cortex/proj/${body?.card?.name}`;
+			const address = `sam/cortex/proj/${body?.card?.name}`;
 			const take = () => hall.inbox.filter(m => !(body.have ?? []).includes(m.id));
 			if ((path === "/v1/poll" && hall.hasPolls) || path === "/v1/sync") {
 				hall.acked.push(...(body.ack ?? []));
 				hall.inbox = hall.inbox.filter(m => !hall.acked.includes(m.id));
-				if (path === "/v1/sync") return reply(200, { cursor: "c", snapshot: true, now: "", cards: [{ ...body.card, person: "neha", address }], gone: [], messages: hall.inbox });
+				if (path === "/v1/sync") return reply(200, { cursor: "c", snapshot: true, now: "", cards: [{ ...body.card, person: "sam", address }], gone: [], messages: hall.inbox });
 				if (body.wait && !take().length) {
 					hall.open++;
 					await new Promise<void>((resolve, reject) => {
@@ -85,7 +85,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 					}).finally(() => { hall.open--; });
 					if (hall.isAway) throw new TypeError("terminated");
 				}
-				return reply(200, { address, person: "neha", now: "", messages: take() });
+				return reply(200, { address, person: "sam", now: "", messages: take() });
 			}
 			if (path === "/v1/end") return reply(200, { ok: true });
 			if (path === "/v1/messages") return reply(200, { id: body.id, state: "delivered", to: body.to, toSession: null });
@@ -108,7 +108,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 }
 
 const message = (id: string, body: string) => ({
-	id, thread: id, replyTo: null, kind: null, to: "neha/cortex/proj/drafter", toSession: null, fallThrough: false,
+	id, thread: id, replyTo: null, kind: null, to: "sam/cortex/proj/drafter", toSession: null, fallThrough: false,
 	from: { address: "r1ckrck/r1ckrck-mbp/AI-server/local-AI-plan", sessionId: "c-7", person: "r1ckrck", device: "r1ckrck-mbp", harness: "claude-code" },
 	body, state: "delivered", sentAt: "", deliveredAt: null, ackedAt: null,
 });

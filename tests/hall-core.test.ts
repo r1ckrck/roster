@@ -11,7 +11,7 @@ const card = (over: Partial<RosterCard> = {}): RosterCard => ({
 const hold = (resource: string): Hold => ({ resource, since: '2026-12-18T10:00:00.000Z', how: 'manual', files: [], filesTotal: 0 })
 const message = (over: Partial<Message> = {}): Message => ({
   id: 'm-1', thread: 'm-1', replyTo: null, kind: null,
-  from: { address: 'neha/neha-mac/notes/scribe', sessionId: 'n-9', person: 'neha', device: 'neha-mac', harness: 'pi' },
+  from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'pi' },
   to: 'r1ckrck/r1ckrck-mbp/AI-server/art', toSession: null, fallThrough: false, body: 'Draft is ready.',
   state: 'delivered', sentAt: '2026-12-18T10:06:00.000Z', deliveredAt: null, ackedAt: null, ...over,
 })
@@ -52,18 +52,18 @@ describe('hall', () => {
 
   test('a delivered message names whose agent sent it, indents the body, and says how to reply', () => {
     const [first, body, reply] = messageText(message({ kind: 'handoff' }), 'r1ckrck', 'roster send').split('\n')
-    expect(first).toBe("[message from scribe on neha-mac · neha's agent · Pi · handoff]")
+    expect(first).toBe("[message from scribe on sam-laptop · sam's agent · Pi · handoff]")
     expect(body).toBe('  Draft is ready.')
     expect(reply).toBe('[to reply: roster send, replyTo m-1]')
     // One's own agents carry no owner; an unknown own person shows the sender's, to be safe.
-    expect(messageText(message(), 'neha', 'roster send').split('\n')[0]).toBe('[message from scribe on neha-mac · Pi]')
-    expect(messageText(message(), null, 'roster send').split('\n')[0]).toBe("[message from scribe on neha-mac · neha's agent · Pi]")
+    expect(messageText(message(), 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop · Pi]')
+    expect(messageText(message(), null, 'roster send').split('\n')[0]).toBe("[message from scribe on sam-laptop · sam's agent · Pi]")
     const axon = message()
     axon.from.harness = 'axon'
-    expect(messageText(axon, 'neha', 'roster send').split('\n')[0]).toBe('[message from scribe on neha-mac · Pi]')
+    expect(messageText(axon, 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop · Pi]')
     const claude = message()
     claude.from.harness = 'claude-code'
-    expect(messageText(claude, 'neha', 'roster send').split('\n')[0]).toBe('[message from scribe on neha-mac]')
+    expect(messageText(claude, 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop]')
   })
 
   test('a body cannot forge a header or reply line', () => {
@@ -94,7 +94,7 @@ describe('hall', () => {
     // Naming no address, it goes to the sender of what it answers; an answer to one's own message, to where that went.
     const received = routeOf(message({ thread: 't-1' }), () => false)
     expect(sendInput({ body: 'hi', replyTo: 'm-1' }, new Map([['m-1', received]])))
-      .toEqual({ to: 'neha/neha-mac/notes/scribe', body: 'hi', toSession: 'n-9', fallThrough: true, replyTo: 'm-1', thread: 't-1' })
+      .toEqual({ to: 'sam/sam-laptop/notes/scribe', body: 'hi', toSession: 'n-9', fallThrough: true, replyTo: 'm-1', thread: 't-1' })
     const own = routeOf(message({ thread: 't-1' }), id => id === 'n-9')
     expect(sendInput({ body: 'hi', replyTo: 'm-1' }, new Map([['m-1', own]])))
       .toEqual({ to: 'r1ckrck/r1ckrck-mbp/AI-server/art', body: 'hi', replyTo: 'm-1', thread: 't-1' })
@@ -106,7 +106,7 @@ describe('hall', () => {
 
   test('a send says who gets it, by name and machine; a mirror says it is never delivered and names its id', () => {
     expect(sendText({ id: 'm-7', state: 'mirrored', to: 'a/b/c/d', toSession: null })).toBe('hall: recorded in the thread for a/b/c/d; shown there, never delivered. Message id m-7.')
-    expect(sendText({ id: 'm-8', state: 'delivered', to: 'neha/neha-mac/notes/scribe', toSession: 'n-9' })).toBe('Sent to scribe on neha-mac.')
-    expect(sendText({ id: 'm-9', state: 'queued', to: 'neha/neha-mac/notes/scribe', toSession: null })).toBe('scribe on neha-mac is offline and gets the message once back online.')
+    expect(sendText({ id: 'm-8', state: 'delivered', to: 'sam/sam-laptop/notes/scribe', toSession: 'n-9' })).toBe('Sent to scribe on sam-laptop.')
+    expect(sendText({ id: 'm-9', state: 'queued', to: 'sam/sam-laptop/notes/scribe', toSession: null })).toBe('scribe on sam-laptop is offline and gets the message once back online.')
   })
 })
