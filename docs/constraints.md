@@ -1,29 +1,45 @@
 # Constraints
 
-Facts about Claude Code and its mod API that the code depends on. Read before you change `hooks/`.
+Facts about Claude Code and its mod API, seen on 2.1.339 to 2.1.358. Read before you change `hooks/`.
 
+## Sessions
 | Fact | What it means here |
 |---|---|
-| `session.end` hooks of every plugin and core share one short wall-clock bound (1.5 s by default). | Send wakes before any slow work. Starting a process (PowerShell on Windows) can use up the bound. |
-| A `tool.call` hook has about 10 s of its own time; `$.clock.sleep` counts toward it, other `$` calls and `next()` don't. A hook on a tool the plugin registered has no budget. | A Bash hook can't wait for a resource. `mcp__roster__wait` can, because roster registered it. |
-| `$.fs.write(path, text, { ifVersion: 0 })`: one caller alone creates the file, whoever else is writing (other users, `roster-hold`'s noclobber create). Other `ifVersion` writes and removes are atomic only among sessions that share one Claude folder. | The claim is taken by create only. A stale claim is removed only under the `<claim>.taking` guard (made by create), after re-reading it stale, never by a conditional remove. Not across machines. |
-| A session remote control spawns (`--sdk-url`) can lack tools a plugin registers late in `session.start`: roster 0.4.3 on cortex, Claude Code 2.1.352. The same flags without `--sdk-url` list them; registering first (0.4.4) fixed it there. | Tools are registered first in `session.start`, before any process, network or slow file work; a call before start-up finishes is answered "still starting". |
-| A session `claude remote-control` spawns runs in print mode (`--print --sdk-url`, stream-json): `session.start` has `isInteractive: false`, yet `$.prompt.submit` starts a new turn once it is idle. Checked on 2.1.352 with a held-open stream-json session. | Such a session (`isRemoteSpawn`: its command line carries `--sdk-url`) is woken like an interactive one; a plain `claude -p` run is not. |
-| A session `claude remote-control` spawns gets a generated name (hostname prefix and suffix) in the session list, not `--name`; Claude Code can retitle it, and the mod API cannot rename a session. | A desk's card and hall address take `ROSTER_NAME`, honoured only when the session's command line carries `--sdk-url`, so the workers and scripts that inherit it keep their own names. |
-| `$.fs.write` creates a file `0600`, whatever the umask, and keeps the mode on a rewrite. Checked on 2.1.352. | A claim is `chmod 644` after it is written (not on Windows): another user's roster reads an unreadable claim as stale and would take it over. `roster-hold` and roster-pi set 644 themselves. |
-| There is no event for a background shell job ending. The session list says `shell` while one runs and `idle` once none does. Checked on 2.1.352. | A background job's window for changed files stays open until a tick sees the session `idle`, 10 minutes at most. |
+| All `session.end` hooks, of every plugin and core, share one short time limit (1.5 s by default). | Send wakes before any slow work. Starting a process (PowerShell on Windows) can use it up. |
+| A session `claude remote-control` spawns runs in print mode (`--print --sdk-url`), so `isInteractive` is false, yet `$.prompt.submit` starts a turn once it is idle. | One with `--sdk-url` on its command line (`isRemoteSpawn`) is woken like an interactive one; a plain `claude -p` run is not. |
+| Such a session can lack tools a plugin registers late in `session.start`. | Register tools first, before any process, network or slow file work. A call before start-up finishes is answered "still starting". |
+| It also gets a generated name, not `--name`. Claude Code can retitle it, and the mod API can't rename a session. | A desk's card and hall address take `ROSTER_NAME`, honoured only with `--sdk-url`. |
+| A hot reload runs `register` and `session.start` again in the same process while the old module's hooks finish. A resumed session is a new process (`CLAUDE_PID` from `$.process.hookEnv()`). | Holds carry over a reload only while their claim stands, and never into a new process. |
+| `/resume` and `/clear` inside a session raise `session.end`, keep the process and go on under another session id, with no `session.start`. | Neither ends roster; `writeCardNow` picks up the new id. |
+| `~/.claude/sessions/*.json` is Claude Code's session list, in its own format. | Trust it only when it lists this session; otherwise go by card heartbeats. |
+| A `claude -p` run waits for a pending `$.http.fetch` before `session.end`, but not for a `$.http.stream`. | The request held open at hall is a stream (`callHeld`). |
+
+## Waking and display
+| Fact | What it means here |
+|---|---|
+| `$.session.send` wakes another idle session but is refused for the sender's own. | Wake others through `send()`, which never throws, and the session itself through `wakeSelf()`. |
+| After the person interrupts, `$.prompt.submit` is refused until they send input. | A hall message then goes in with their next prompt. A desk stopped from a phone gets none until someone types in it, though the sender reads "Sent to …". |
+| Claude Code's notices pass `session.append` (door `notice`) before they are drawn, with no id for their kind. | The line about a session waiting for this one is matched by its words (`IDLE_REQUEST`). If Claude Code rewords it, its own text shows again. |
+| A mod's `ui.render` hook is skipped for a prompt that mod submitted. | roster can't hide the `[to reply: …]` line of a message that woke the session; another mod can. |
+
+## Commands and tools
+| Fact | What it means here |
+|---|---|
+| A `tool.call` hook has about 10 s of its own time; `$.clock.sleep` counts, other `$` calls and `next()` don't. A hook on the plugin's own tool has no limit. | A Bash hook can't wait for a resource; `mcp__roster__wait` can. |
+| A foreground Bash call past its timeout (2 min by default) or on Ctrl+B moves to the background: the result carries `backgroundTaskId` and the command keeps running. | Its hold stays until released. |
+| No event marks the end of a background shell job. The session list says `shell` while one runs. | Its window for changed files stays open until a tick sees `idle`, 10 minutes at most. |
+
+## Files and processes
+| Fact | What it means here |
+|---|---|
+| `$.fs.write` with `ifVersion: 0` creates a file for one caller alone, whoever else writes. Other `ifVersion` writes and removes are atomic only among sessions that share a Claude folder. | Take a claim by create only. Remove a stale one only under the `<claim>.taking` guard, after re-reading it as stale, never by a conditional remove. |
+| `$.fs.write` creates files `0600` whatever the umask, and keeps the mode on a rewrite. | A claim is `chmod 644` after it is written: another user's roster reads an unreadable claim as stale and would take it over. |
 | `$.fs.stat` can return no `version`. | Conditional removes fall back to a plain remove. |
 | A reader can find a file empty or half written. `$.fs.rename` replaces in one step, but can fail on Windows while the target is open. | Cards are written beside and renamed, with a plain write as fallback. |
-| Claude Code moves a foreground Bash call to the background past its timeout (2 min by default) or on Ctrl+B. The result then carries `backgroundTaskId`, and the command keeps running. | A hold taken by that command stays until released. |
-| A hot reload runs `register` and `session.start` again in the same process, while the old module's running hooks finish. A resumed session is a new process (`CLAUDE_PID` from `$.process.hookEnv()`). | Holds carry over a reload only while their claim stands, and never into a new process. |
-| `~/.claude/sessions/*.json` is Claude Code's session list, in its own format. | Trust it only when it lists this session; otherwise go by card heartbeats. |
-| Edit, Write and NotebookEdit hooks don't see files changed by shell commands. | Changed-file lists miss shell edits. |
-| `$.session.send` to another idle session wakes it; to the sender's own session it is refused ("no live session on this machine has id"). `$.prompt.submit` starts a turn once the session is idle. Checked interactively on 2.1.352. | Wakes of other sessions go through `send()`, which never throws; a session wakes itself through `wakeSelf()`. |
-| The `claude-code` module's types exist only once the engine loads the mod; the repo has no tsconfig. | typescript-lsp flags the `claude-code` import. `claude plugin validate .` is the type check. |
-| Claude Code's own notices pass `session.append` (door `notice`) before they are drawn, and a rewrite of their text is what the screen shows. They carry no id for their kind, only the words. Checked on 2.1.358. | The line about a session waiting for this one is matched by its words (`IDLE_REQUEST`); if Claude Code rewords it, its own text shows again. |
-| A mod's own `ui.render` hook is skipped for the row of a prompt it submitted itself ("re-entry" in the debug log), on every later redraw too; another mod's hook is asked. Checked on 2.1.358. | roster can't hide the `[to reply: …]` line of a hall message that woke an idle session; a hook in another mod can. |
-| Process ids from Git Bash (`$$`) are MSYS ids, not Windows ids. | Claims are judged by their process only off Windows; on Windows, by session, card and two looks at the file. |
-| `claude plugin test` fakes only the host's OS. | Windows behaviour is checked only by running the suite on the PC. |
-| A `claude -p` run waits for a pending `$.http.fetch` before it raises `session.end`, wherever the call was started; a pending `$.http.stream` doesn't hold it up. Either is closed when the process ends, killed or not. Checked on 2.1.339 (stream) and 2.1.358. | The request held open at hall is a stream (`callHeld`). |
-| After the person interrupts, `$.prompt.submit` is refused until they send input ("the session was stopped and nobody has sent input since" in the debug log). Checked on 2.1.358. | A hall message that comes then waits for the person's next prompt and goes in with it. A desk stopped from a phone gets no messages until someone types in it. The sender still reads "Sent to …". |
-| A `/resume` inside a session raises `session.end` with reason `resume`, keeps the process and goes on under the other session's id, with no `session.start`, as `/clear` does. Checked on 2.1.358. | Neither ends roster; `writeCardNow` picks up the new id. |
+| Process ids from Git Bash (`$$`) are MSYS ids, not Windows ids. | Claims are judged by their process only off Windows. |
+
+## Checks
+| Fact | What it means here |
+|---|---|
+| The `claude-code` module's types exist only once the engine loads the mod. | typescript-lsp flags that import; `claude plugin validate .` is the type check. |
+| `claude plugin test` fakes only the host's OS. | Windows behaviour is checked only by running it on Windows. |

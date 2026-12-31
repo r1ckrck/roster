@@ -1,14 +1,12 @@
 # Server desk
 
-An optional setup for a Linux server that agents on your other machines can hand work to. One long-running Claude session, the **desk**, takes requests over Claude Code's own messaging and starts a named **worker** for each task. The asking agent then talks to the worker directly. Workers close themselves when the task is done, and a timer closes the ones that are finished, dead or idle.
+An optional setup for a Linux server that agents on your other machines can hand work to. One long-running Claude session, the **desk**, takes requests over Claude Code's own messaging and starts a named **worker** for each task. The asking agent then talks to the worker directly. A timer closes workers that are finished, dead or idle.
 
 ```
 laptop agent ──SendMessage──▶ server-desk ──srv-spawn──▶ srv-<task> (tmux)
      ▲                                                        │
      └───────────────────── reports, follow-ups ──────────────┘
 ```
-
-roster itself doesn't need any of this; it only tells agents on your other machines how to reach the desk (see [Other machines](../README.md#other-machines)).
 
 ## Requirements
 
@@ -19,7 +17,7 @@ roster itself doesn't need any of this; it only tells agents on your other machi
 
 ## Setup
 
-The examples use the user `agent`, the work folder `/opt/desk` and the desk name `server-desk`. Change them to taste; the scripts read them from settings (step 4).
+The examples use the user `agent`, the work folder `/opt/desk` and the desk name `server-desk`. Change them to taste; the scripts read the folder and desk name from settings (step 4).
 
 **1. A user for the agents.** A separate user with no sudo keeps the agents' reach to what you give it.
 
@@ -63,16 +61,13 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-desk
 
 If `systemctl --user` fails with "Failed to connect to bus", the shell inherited another user's session (common after `su` or from a Claude shell). Run it as `env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user ...`.
 
-Restart it with `systemctl --user restart claude-desk` and read its log with `journalctl --user -u claude-desk`. A restart ends the desk's workers. A user service can't wait for the network to come up, so its first start at boot can fail; `Restart=always` retries it every 10 s.
+Restart it with `systemctl --user restart claude-desk`, which usually ends its workers too, and read its log with `journalctl --user -u claude-desk`. Its first start at boot can fail before the network is up; it is retried every 10 s.
 
-If the desk ran as a system service before, stop that one first, so two desks never run at once: `sudo systemctl disable --now claude-desk`, then remove its unit from `/etc/systemd/system/`.
-
-The service's start-up session is the desk. It shows in `/peers` on your other machines under its `--name`. Its roster card, board entry and hall address take `ROSTER_NAME`, whatever Claude Code calls the session, so agents on every device reach it as `server-desk`. Other sessions you open on the server from the app keep their own names while the desk holds it. Claude Code's own label (ListAgents, the app) shows a generated name until you rename it once: open the desk in the Claude app and type `/rename server-desk`. That label then holds across restarts.
+The service's start-up session is the desk. Its roster card and hall address take `ROSTER_NAME`; Claude Code's own label (ListAgents, the app) shows a generated name until you open the desk in the Claude app and type `/rename server-desk`. That label holds across restarts. Other sessions you open on the server from the app keep their own names.
 
 **6. The reap timer**, as `agent`:
 
 ```
-mkdir -p ~/.config/systemd/user
 cp ~/roster/server/systemd/srv-reap.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now srv-reap.timer
 systemctl --user list-timers | grep srv-reap
@@ -92,23 +87,20 @@ systemctl --user list-timers | grep srv-reap
 
 | Script | Does |
 |---|---|
-| `srv-spawn <task> [dir] "<brief>" [--from <peer>] [--multi]` | Starts `claude --name srv-<task> --remote-control srv-<task> --permission-mode auto` in tmux (`-L srv`), with a brief naming the worker, its task, its requester and how to finish. Records it in `~/.local/state/srv/`. Where hall is set up (`~/.config/hall/client.json`), it prints the name only once the worker is in hall's directory, or after `SRV_HALL_WAIT` seconds. Exits 0 started, 2 usage, 3 already running (prints the name to reuse), 4 at capacity, 5 folder not trusted, 6 failed to start, checked in that order. |
-| `srv-done` | Run by a worker when its whole task is done. Marks its record; it can't close its own session, since auto mode blocks an agent from killing a job it didn't start. |
-| `srv-reap` | Run by the timer. Closes recorded workers that are done, gone, dead, or idle longer than `SRV_IDLE_MAX`, then clears their records. Idle means nothing written to the worker's transcript (no message, tool call or result, its subagents' included) for that long, whatever its status says: a worker stuck on a hung tool or an unanswered prompt closes, and one that keeps working stays however long it runs. Before its transcript exists, its status decides. It only acts on records, so sessions it didn't start are never touched. |
+| `srv-spawn <task> [dir] "<brief>" [--from <peer>] [--multi]` | Starts the worker `srv-<task>` in tmux (`-L srv`), with Remote Control and auto mode on, and a brief naming the worker, its task, its requester and how to finish. With hall set up, it prints the name once the worker is in hall's directory, or after `SRV_HALL_WAIT` seconds. Exits 0 started, 2 usage, 3 already running (prints the name to reuse), 4 at capacity, 5 folder not trusted, 6 failed to start. |
+| `srv-done` | Run by a worker when its whole task is done. It only marks the worker's record, since auto mode blocks an agent from closing its own session. |
+| `srv-reap` | Run by the timer. Closes workers that are done, dead, or have written nothing to their transcript for `SRV_IDLE_MAX`: one stuck on a hung tool or an unanswered prompt closes, and one that keeps working stays. It never touches sessions `srv-spawn` didn't start. |
 | `srv-list` | Recorded workers: name, live/dead/done, status, idle seconds, requester, folder. |
 
-A one-off worker reports once and closes. With `--multi`, which the desk adds when a request says the work takes several exchanges, the worker stays for follow-ups until the requester says the whole task is done.
+A worker reports once and closes. With `--multi`, which the desk adds when a request says the work takes several exchanges, it stays until the requester says the whole task is done.
 
-Logs: `~/.local/state/srv/srv.log`.
+Records and the log (`srv.log`) are in `~/.local/state/srv/`.
 
 ## Good to know
 
-- **The desk resumes its session.** On every restart, `claude remote-control` resumes the session it last recorded for the folder (`~/.claude/projects/<folder>/bridge-pointer.json`), so changing `--name` doesn't rename it. Rename it with `/rename` from the Claude app; that changes Claude Code's label only, since roster names the desk by `ROSTER_NAME`. For a fresh desk: stop the service, move that pointer file aside, start it.
-- **"This folder is already served…"** can stop the first start after a fresh desk. It clears itself within about a minute; `Restart=always` brings it up.
-- **A restart of the desk service usually closes every worker**: the desk normally starts the workers' tmux server, so it runs under the service. Start more afterwards.
-- **Running sessions keep their old version and rules.** A long-running desk keeps its Claude Code binary, plugins and CLAUDE.md until restarted. `/reload-plugins` isn't available over Remote Control, so restart the service.
-- **Group changes** reach the desk and workers only once the user's service manager restarts: after `usermod -aG`, run `sudo systemctl restart user@$(id -u agent)`. That restarts every service of the user's, the desk and its workers included. Restarting the desk alone keeps the old groups.
-- **A worker can't see its own name**, so the brief tells it, and `srv-done` finds its record through `SRV_NAME`, which tmux sets.
+- **The desk resumes its session** on every restart, from `~/.claude/projects/<folder>/bridge-pointer.json`, so changing `--name` doesn't rename it. For a fresh desk: stop the service, move that file aside, start it. "This folder is already served…" can then stop the first start; it clears within about a minute.
+- **A running desk keeps its Claude Code version, plugins and CLAUDE.md** until you restart the service. `/reload-plugins` isn't available over Remote Control.
+- **Group changes** (`usermod -aG`) need `sudo systemctl restart user@$(id -u agent)`, which restarts all the user's services. Restarting the desk alone keeps the old groups.
 
 ## Safety
 
@@ -116,4 +108,4 @@ Logs: `~/.local/state/srv/srv.log`.
 - Messages between machines, and the transcripts of sessions with Remote Control on, pass through Anthropic's servers.
 - A message from another session can't approve a permission prompt or change settings; the receiving session's own rules apply.
 - Keep the agent user unprivileged and give it only the folders it needs.
-- The desk is the agent user's own service, so an agent can change and restart it. Keep that in mind when you write its rules.
+- The desk is the agent user's own service, so an agent can change and restart it.
