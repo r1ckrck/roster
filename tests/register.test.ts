@@ -1238,7 +1238,7 @@ function fakeHall(on: On): FakeHall {
     const own = h.answer?.(path, body)
     if (own) return reply(own.status, own.body)
     if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: 'd004bfdb7c97' })
-    const address = `r1ckrck/r1ckrck-mbp/proj/${body?.card?.name}`
+    const address = `r1ckrck/alex-laptop/proj/${body?.card?.name}`
     const take = () => h.inbox.filter(m => !(body.have ?? []).includes(m.id))
     if (path === '/v1/poll' || path === '/v1/sync') {
       h.acked.push(...(body.ack ?? []))
@@ -1262,7 +1262,7 @@ function fakeHall(on: On): FakeHall {
 }
 
 const hallMessage = (id: string, body: string) => ({
-  id, thread: id, replyTo: null, kind: null, to: 'r1ckrck/r1ckrck-mbp/proj/agent-me', toSession: null, fallThrough: false,
+  id, thread: id, replyTo: null, kind: null, to: 'r1ckrck/alex-laptop/proj/agent-me', toSession: null, fallThrough: false,
   from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'pi' },
   body, state: 'delivered', sentAt: '', deliveredAt: null, ackedAt: null,
 })
@@ -1335,7 +1335,7 @@ test('a send while hall does not answer says so without the error name', async (
   const h = fakeHall(on)
   h.answer = () => { throw new Error('aborted') }
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/art', body: 'hi' } as never)
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/art', body: 'hi' } as never)
   expect(r.result).toBe('hall: nothing was sent: hall did not answer.')
   expect(w.debug.some(l => l.includes('HooksError'))).toBe(true)
 })
@@ -1417,10 +1417,10 @@ test('a mirrored brief and its result go to hall as mirrors, the result in the b
     ? { status: 200, body: { id: body.id, state: body.mirror ? 'mirrored' : 'delivered', to: body.to, toSession: null } }
     : undefined
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const brief = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', kind: 'handoff', mirror: true })
+  const brief = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the brief', kind: 'handoff', mirror: true })
   const briefId = /Message id (\S+)\./.exec(String(brief.result))?.[1]
   expect(briefId).toBeTruthy()
-  await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the result', kind: 'result', replyTo: briefId, mirror: true })
+  await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the result', kind: 'result', replyTo: briefId, mirror: true })
   const sends = h.calls.filter(c => c.path === '/v1/messages').map(c => c.body)
   expect(sends.map(b => [b.mirror, b.kind])).toEqual([[true, 'handoff'], [true, 'result']])
   expect(sends[1].thread).toBe(briefId)
@@ -1461,12 +1461,12 @@ test('a mirror is refused while hall is an older api, which would deliver it', a
   const h = fakeHall(on)
   h.answer = path => (path === '/v1/health' ? { status: 200, body: { ok: true, version: '0.1.0', api: '9982b474bb57' } } : undefined)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', mirror: true })
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
   expect(String(r.result)).toContain('does not take mirrors yet')
   expect(h.calls.some(c => c.path === '/v1/messages')).toBe(false)
   // hall is upgraded while the session runs: the next mirror goes.
   h.answer = (path, body) => path === '/v1/messages' ? { status: 200, body: { id: body.id, state: 'mirrored', to: body.to, toSession: null } } : undefined
-  const r2 = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-mbp/proj/baton-t1', body: 'the brief', mirror: true })
+  const r2 = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
   expect(String(r2.result)).toContain('never delivered')
 })
 
@@ -1708,13 +1708,13 @@ test('lockDir in the user file puts the claims in the machine-wide folder, refre
 test('a claim from another user or a roster-hold process stands while its file is fresh, and is taken over once it is not', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const claim = `${SHARED_LOCKS}/gpu.json`
-  const other = JSON.stringify({ sessionId: 'process:cortex:812', name: 'roster-hold cortex-profile', since: new Date(T0 - 40 * 60_000).toISOString() })
+  const other = JSON.stringify({ sessionId: 'process:render-box:812', name: 'roster-hold render-profile', since: new Date(T0 - 40 * 60_000).toISOString() })
   const w = world(on, machineFiles({ [USER_CONFIG]: JSON.stringify({ ...JSON.parse(gpuConfig), lockDir: SHARED_LOCKS }), [claim]: other }))
   w.mtimes.set(claim, T0 - 20_000)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
   const held = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })
-  expect(String(held.result)).toContain('gpu was just taken by roster-hold cortex-profile')
-  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('process:cortex:812')
+  expect(String(held.result)).toContain('gpu was just taken by roster-hold render-profile')
+  expect(JSON.parse(w.files.get(claim)!).sessionId).toBe('process:render-box:812')
   // Its process stopped refreshing it: four minutes on, it is stale and taken over.
   await clock.advance(4 * 60_000)
   const again = await $.tool.call({ tool: 'mcp__roster__hold', resource: 'gpu' })

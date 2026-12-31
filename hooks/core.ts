@@ -795,7 +795,7 @@ export function lockBlock(resource: string, name: string): string {
 /** A claim. `pid`, `host` and `user` name the holding process, so a taker on the same host can see it run. */
 export type Lock = { sessionId: string; name: string; since: string; pid?: number; host?: string; user?: string }
 
-/** A host name as every holder writes it: lower case, before the first dot (`r1ckrck-MBP.local` → `r1ckrck-mbp`). */
+/** A host name as every holder writes it: lower case, before the first dot (`Alex-Laptop.local` → `alex-laptop`). */
 export const shortHost = (h: string) => h.trim().toLowerCase().split('.')[0] ?? ''
 
 export function parseLock(text: string | undefined): Lock | null {
