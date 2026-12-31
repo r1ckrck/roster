@@ -305,6 +305,23 @@ test("Esc during a run: a waiting message comes at the next tick, once", async (
 	}
 });
 
+test("a session renamed while it runs has its new name on the card at the next tick; a cleared name falls back", async t0 => {
+	t0.mock.timers.enable({ apis: ["setInterval"] });
+	const t = setup();
+	await t.fire("session_start");
+	await t.settle();
+	const last = () => t.hall.calls.filter(c => c.path === "/v1/poll").at(-1)!.body.card;
+	const { name: _, ...rest } = last();
+	for (const [name, shown] of [["proofreader", "proofreader"], ["x".repeat(120), "x".repeat(100)], [undefined, "proj-p-1"]] as const) {
+		await t.fire("session_info_changed", { type: "session_info_changed", name });
+		t0.mock.timers.tick(30_000);
+		await t.settle();
+		assert.deepEqual(last(), { ...rest, name: shown });
+	}
+	await t.fire("session_shutdown");
+	await t.fire("session_info_changed", { type: "session_info_changed", name: "late" });
+});
+
 test("a busy session gets its messages when its run settles, and a long body goes to the spill folder", async () => {
 	const t = setup();
 	t.setIdle(false);

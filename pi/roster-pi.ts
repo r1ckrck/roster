@@ -200,6 +200,9 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		return { status: r.status, data };
 	}
 
+	/** The session's name, or the project's with the start of the session id. hall refuses a card whose name is over 100 characters. */
+	const cardName = (name: string | undefined, root: string, sessionId: string) => (name || `${basename(root)}-${sessionId.slice(0, 4)}`).slice(0, 100);
+
 	function card(st: State): Card {
 		return {
 			sessionId: st.sessionId,
@@ -362,7 +365,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		const st: State = {
 			isDriven,
 			ctx, sessionId, root, config, lockDir, claims: new Map(), looks: new Map(), timer: null,
-			name: pi.getSessionName?.() ?? ctx.sessionManager.getSessionName?.() ?? `${basename(root)}-${sessionId.slice(0, 4)}`,
+			name: cardName(pi.getSessionName?.() ?? ctx.sessionManager.getSessionName?.(), root, sessionId),
 			startedAt: iso(env.now()),
 			hall: client ? { client, routes: new Map(), inbox: [], shown: new Set(), ack: [], person: null, synced: false, inflight: null, line: null, isUp: false, sentCard: null, lookedAt: env.now() } : null,
 		};
@@ -371,6 +374,9 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		st.timer.unref?.();
 		if (st.hall) void listen(st);
 	});
+
+	// A new name reaches hall with the next tick's card.
+	pi.on("session_info_changed", async (event: { name: string | undefined }) => { if (s) s.name = cardName(event.name, s.root, s.sessionId); });
 
 	// Closing axon aborts its run before session_shutdown: a message handed over then would hold the close for its answer.
 	// Esc looks the same, so after any abort a waiting message is left to the next tick.
