@@ -109,7 +109,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 
 const message = (id: string, body: string) => ({
 	id, thread: id, replyTo: null, kind: null, to: "sam/render-box/proj/drafter", toSession: null, fallThrough: false,
-	from: { address: "r1ckrck/alex-laptop/AI-server/local-AI-plan", sessionId: "c-7", person: "r1ckrck", device: "alex-laptop", harness: "claude-code" },
+	from: { address: "alex/alex-laptop/garden/planner", sessionId: "c-7", person: "alex", device: "alex-laptop", harness: "claude-code" },
 	body, state: "delivered", sentAt: "", deliveredAt: null, ackedAt: null,
 });
 
@@ -164,7 +164,7 @@ test("a message wakes an idle axon session, labelled with whose agent sent it, a
 	assert.equal(t.sent.length, 1);
 	assert.equal(t.sent[0]!.deliverAs, "followUp");
 	assert.equal(t.sent[0]!.triggerTurn, true);
-	assert.match(t.sent[0]!.content, /^\[message from local-AI-plan on alex-laptop · r1ckrck's agent\]\n {2}Take the render queue\.\n\[to reply: hall_send, replyTo m-1\]$/);
+	assert.match(t.sent[0]!.content, /^\[message from planner on alex-laptop · alex's agent\]\n {2}Take the render queue\.\n\[to reply: hall_send, replyTo m-1\]$/);
 	const card = t.hall.calls.find(c => c.path === "/v1/poll")!.body.card;
 	assert.equal(card.project, "proj");
 	assert.ok(t.hall.acked.includes("m-1"));
@@ -242,7 +242,7 @@ test("a hall without polls is synced instead", async () => {
 	await t.fire("session_start");
 	await t.settle();
 	assert.equal(t.sent.length, 1);
-	assert.match(t.sent[0]!.content, /r1ckrck's agent\]/);
+	assert.match(t.sent[0]!.content, /alex's agent\]/);
 	assert.ok(t.hall.acked.includes("m-1"));
 	await t.fire("session_shutdown");
 });
@@ -253,7 +253,7 @@ test("a reply needs only the message id and a body; after a restart hall is aske
 	await t.fire("session_start");
 	await t.settle();
 	const send = (params: unknown) => t.tools.get("hall_send")!.execute("c", params);
-	const reply = { to: "r1ckrck/alex-laptop/AI-server/local-AI-plan", toSession: "c-7", fallThrough: true };
+	const reply = { to: "alex/alex-laptop/garden/planner", toSession: "c-7", fallThrough: true };
 	await send({ replyTo: "m-1", body: "On it." });
 	await send({ replyTo: "m-old", body: "Done." });
 	const sends = t.hall.calls.filter(c => c.path === "/v1/messages").map(c => c.body);

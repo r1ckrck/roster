@@ -1238,7 +1238,7 @@ function fakeHall(on: On): FakeHall {
     const own = h.answer?.(path, body)
     if (own) return reply(own.status, own.body)
     if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: 'd004bfdb7c97' })
-    const address = `r1ckrck/alex-laptop/proj/${body?.card?.name}`
+    const address = `alex/alex-laptop/proj/${body?.card?.name}`
     const take = () => h.inbox.filter(m => !(body.have ?? []).includes(m.id))
     if (path === '/v1/poll' || path === '/v1/sync') {
       h.acked.push(...(body.ack ?? []))
@@ -1252,9 +1252,9 @@ function fakeHall(on: On): FakeHall {
         const late = h.answer?.(path, body)
         if (late) return reply(late.status, late.body)
       }
-      return reply(200, { address, person: 'r1ckrck', now: '', messages: take() })
+      return reply(200, { address, person: 'alex', now: '', messages: take() })
     }
-    if (path === '/v1/sync') return reply(200, { cursor: '1', snapshot: true, now: '', cards: [{ ...body.card, person: 'r1ckrck', address }], gone: [], messages: h.inbox })
+    if (path === '/v1/sync') return reply(200, { cursor: '1', snapshot: true, now: '', cards: [{ ...body.card, person: 'alex', address }], gone: [], messages: h.inbox })
     if (path === '/v1/end') return reply(200, { ok: true })
     return reply(404, { error: 'not_found', message: path })
   })
@@ -1262,7 +1262,7 @@ function fakeHall(on: On): FakeHall {
 }
 
 const hallMessage = (id: string, body: string) => ({
-  id, thread: id, replyTo: null, kind: null, to: 'r1ckrck/alex-laptop/proj/agent-me', toSession: null, fallThrough: false,
+  id, thread: id, replyTo: null, kind: null, to: 'alex/alex-laptop/proj/agent-me', toSession: null, fallThrough: false,
   from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'pi' },
   body, state: 'delivered', sentAt: '', deliveredAt: null, ackedAt: null,
 })
@@ -1335,7 +1335,7 @@ test('a send while hall does not answer says so without the error name', async (
   const h = fakeHall(on)
   h.answer = () => { throw new Error('aborted') }
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/art', body: 'hi' } as never)
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/art', body: 'hi' } as never)
   expect(r.result).toBe('hall: nothing was sent: hall did not answer.')
   expect(w.debug.some(l => l.includes('HooksError'))).toBe(true)
 })
@@ -1417,10 +1417,10 @@ test('a mirrored brief and its result go to hall as mirrors, the result in the b
     ? { status: 200, body: { id: body.id, state: body.mirror ? 'mirrored' : 'delivered', to: body.to, toSession: null } }
     : undefined
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const brief = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the brief', kind: 'handoff', mirror: true })
+  const brief = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/baton-t1', body: 'the brief', kind: 'handoff', mirror: true })
   const briefId = /Message id (\S+)\./.exec(String(brief.result))?.[1]
   expect(briefId).toBeTruthy()
-  await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the result', kind: 'result', replyTo: briefId, mirror: true })
+  await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/baton-t1', body: 'the result', kind: 'result', replyTo: briefId, mirror: true })
   const sends = h.calls.filter(c => c.path === '/v1/messages').map(c => c.body)
   expect(sends.map(b => [b.mirror, b.kind])).toEqual([[true, 'handoff'], [true, 'result']])
   expect(sends[1].thread).toBe(briefId)
@@ -1461,12 +1461,12 @@ test('a mirror is refused while hall is an older api, which would deliver it', a
   const h = fakeHall(on)
   h.answer = path => (path === '/v1/health' ? { status: 200, body: { ok: true, version: '0.1.0', api: '9982b474bb57' } } : undefined)
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
   expect(String(r.result)).toContain('does not take mirrors yet')
   expect(h.calls.some(c => c.path === '/v1/messages')).toBe(false)
   // hall is upgraded while the session runs: the next mirror goes.
   h.answer = (path, body) => path === '/v1/messages' ? { status: 200, body: { id: body.id, state: 'mirrored', to: body.to, toSession: null } } : undefined
-  const r2 = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
+  const r2 = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
   expect(String(r2.result)).toContain('never delivered')
 })
 
@@ -1479,10 +1479,10 @@ test('a send to an address with several sessions lists them; the session ends at
     : undefined
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'r1ckrck/r1ckrck-pc/proj/art', body: 'hi' })
+  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-desktop/proj/art', body: 'hi' })
   expect(String(r.result)).toContain('toSession "a-1"')
   const sendCall = h.calls.find(c => c.path === '/v1/messages')!
-  expect(sendCall.body).toEqual(expect.objectContaining({ from: 'me-1', to: 'r1ckrck/r1ckrck-pc/proj/art', body: 'hi' }))
+  expect(sendCall.body).toEqual(expect.objectContaining({ from: 'me-1', to: 'alex/alex-desktop/proj/art', body: 'hi' }))
   await $.session.end({ reason: 'other', sessionId: 'me-1', resume: { sessionId: 'me-1' } as never })
   expect(h.calls.at(-1)).toEqual({ path: '/v1/end', body: { sessionId: 'me-1' } })
 })
