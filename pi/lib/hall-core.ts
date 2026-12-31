@@ -3,7 +3,7 @@ import type { Card as RosterCard, Hold as RosterHold, Wait } from './core.ts'
 import type { Card, Candidate, Hold, Message, PollResponse, SendResponse, SyncResponse } from './hall-types.ts'
 
 /** The api hash of hall-types.ts's first line; /v1/health's `api` must match it. */
-export const HALL_API = '5b63ed6105fc'
+export const HALL_API = 'd004bfdb7c97'
 export const HALL_HARNESS = 'claude-code'
 export const SYNC_TIMEOUT_MS = 5_000
 /** How long hall is asked to hold a poll open, its own maximum, and how long to wait for that answer. */
@@ -16,13 +16,19 @@ const MAX_BODY = 64 * 1024
 
 export type HallClient = { url: string; token: string }
 
-/** `client.json` as written: `{ url, tokens: { "claude-code": "…" } }`; null when this harness has no token. */
-export function parseClient(text: string | undefined, harness = HALL_HARNESS): HallClient | null {
+/** The names axon's token has in `client.json`, and its harness in a message or a card. */
+export const AXON_HARNESSES = ['axon', 'pi'] as const
+
+/**
+ * `client.json` as written: `{ url, tokens: { "claude-code": "…" } }`; null when this harness has no token.
+ * With several names for it, the first that has a token counts.
+ */
+export function parseClient(text: string | undefined, harnesses: readonly string[] = [HALL_HARNESS]): HallClient | null {
   if (!text) return null
   try {
     const c = JSON.parse(text) as { url?: unknown; tokens?: Record<string, unknown> }
-    const token = c.tokens?.[harness]
-    if (typeof c.url !== 'string' || !/^https?:\/\//.test(c.url) || typeof token !== 'string' || !token) return null
+    const token = harnesses.map(h => c.tokens?.[h]).find(t => typeof t === 'string' && t !== '')
+    if (typeof c.url !== 'string' || !/^https?:\/\//.test(c.url) || typeof token !== 'string') return null
     return { url: c.url.replace(/\/+$/, ''), token }
   } catch {
     return null
@@ -66,17 +72,17 @@ export function fromSync(r: SyncResponse, sessionId: string): PollResponse {
 
 /**
  * How a hall message reaches the agent: a fixed first line naming the sender and its machine, whether it is
- * a Pi agent, and its person only when that is not this session's (the trust rule turns on it: hall
+ * an axon agent, and its person only when that is not this session's (the trust rule turns on it: hall
  * stamps both from the sender's token), then the body indented two spaces, so no body line can pass for a header or the reply line.
  * The reply line names this client's send tool and the message: the tool knows who sent it (`Route`).
  */
 export function messageText(m: Message, myPerson: string | null, sendTool: string): string {
   const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
   const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
-  const pi = m.from.harness === 'pi' ? ' · Pi' : ''
+  const axon = (AXON_HARNESSES as readonly string[]).includes(m.from.harness) ? ' · Pi' : ''
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
-    `[message from ${name} on ${m.from.device}${whose}${pi}${kind}]`,
+    `[message from ${name} on ${m.from.device}${whose}${axon}${kind}]`,
     m.body.split('\n').map(line => `  ${line}`).join('\n'),
     `[to reply: ${sendTool}, replyTo ${m.id}]`,
   ].join('\n')

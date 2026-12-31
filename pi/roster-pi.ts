@@ -1,4 +1,5 @@
-// roster-pi: roster for Pi agents. hall (directory and messages) and one-at-a-time machine claims (gpu),
+// roster-pi: roster for axon, a coding agent built on Pi; plain Pi can load it too. hall (directory and messages) and
+// one-at-a-time machine claims (gpu),
 // sharing roster's logic through the copies in lib/, which a test keeps identical to roster's hooks/.
 // Plain Node: no Pi import at run time, so the tests run outside Pi; index.ts hands in what Pi provides.
 import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
@@ -6,7 +7,7 @@ import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, isLockStale, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
-import { END_TIMEOUT_MS, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, fromSync, messagesText, parseClient, projectOf, renderCards, renderThread, retryMs, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
+import { AXON_HARNESSES, END_TIMEOUT_MS, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, fromSync, messagesText, parseClient, projectOf, renderCards, renderThread, retryMs, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
 import type { HallClient, Route } from "./lib/hall-core.ts";
 import type { Card, Message, PollRequest, PollResponse, SendResponse, SyncResponse } from "./lib/hall-types.ts";
 
@@ -148,7 +149,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	}
 
 	/**
-	 * roster's own rule, isLockStale. Pi sees no session list or cards, and a /roster free removes the
+	 * roster's own rule, isLockStale. axon sees no session list or cards, and a /roster free removes the
 	 * claim itself, so those signs are empty here: the claim's process on this host, else two looks.
 	 */
 	function isClaimStale(st: State, path: string, mtimeMs: number): boolean {
@@ -257,7 +258,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		}
 	}
 
-	/** Resolves after `ms`, or at once when `signal` aborts; it never keeps Pi running. */
+	/** Resolves after `ms`, or at once when `signal` aborts; it never keeps axon running. */
 	const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
 		const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
 		const timer = setTimeout(done, ms);
@@ -310,7 +311,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		return { ...m, body: `${head}\n${pointer}` };
 	}
 
-	/** Hands waiting messages to Pi as a new turn: only while idle, since an aborted run drops queued follow-ups. */
+	/** Hands waiting messages to axon as a new turn: only while idle, since an aborted run drops queued follow-ups. */
 	function deliver(st: State): void {
 		const h = st.hall;
 		if (!h?.inbox.length || !st.ctx.isIdle() || st.isDriven) return;
@@ -351,7 +352,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		const root = rootOf(ctx.cwd);
 		const config = mergeConfig(parseConfig(readText(join(claudeDir, "roster.json"))), parseConfig(readText(join(root, ".claude", "roster.json"))));
 		const lockDir = env.get("ROSTER_LOCK_DIR") ?? config.lockDir ?? join(claudeDir, "roster", "locks");
-		const client = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), "pi");
+		const client = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), AXON_HARNESSES);
 		const sessionId = ctx.sessionManager.getSessionId();
 		// Driven by baton over rpc (BATON_TASK): its card and sync stay, but it gets no hall tools and no message
 		// turns, which would run work outside baton's task. Unacked, a message stays with this session, then
@@ -371,7 +372,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 		if (st.hall) void listen(st);
 	});
 
-	// Closing Pi aborts its run before session_shutdown: a message handed over then would hold the close for its answer.
+	// Closing axon aborts its run before session_shutdown: a message handed over then would hold the close for its answer.
 	// Esc looks the same, so after any abort a waiting message is left to the next tick.
 	pi.on("agent_settled", async (event: { aborted: boolean }) => { if (s && !event.aborted) deliver(s); });
 
@@ -420,9 +421,9 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	const opt = (t: unknown) => Type.Optional(t);
 	const off = () => text("hall is not set up on this device.");
 
-	// No pi token in hall's client file (a device without hall): no hall tools at all. Judged once, at load;
-	// a token added later takes a Pi restart.
-	const hasHall = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), "pi") !== null;
+	// No token for axon in hall's client file (a device without hall): no hall tools at all. Judged once, at load;
+	// a token added later takes an axon restart.
+	const hasHall = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), AXON_HARNESSES) !== null;
 	if (hasHall) {
 		pi.registerTool({
 			name: SEND_TOOL,

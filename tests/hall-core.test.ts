@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { errorText, fromSync, hallCard, messageText, parseClient, projectOf, retryMs, routeOf, sendInput, sendText } from '../hooks/hall-core.ts'
+import { AXON_HARNESSES, errorText, fromSync, hallCard, messageText, parseClient, projectOf, retryMs, routeOf, sendInput, sendText } from '../hooks/hall-core.ts'
 import type { Card as RosterCard, Hold } from '../hooks/core.ts'
 import type { Card, Message } from '../hooks/hall-types.ts'
 
@@ -19,6 +19,13 @@ const message = (over: Partial<Message> = {}): Message => ({
 describe('hall', () => {
   test('the client file needs a url and this harness\'s token', () => {
     expect(parseClient('{"url":"http://hall:8790/","tokens":{"claude-code":"t1","pi":"t2"}}')).toEqual({ url: 'http://hall:8790', token: 't1' })
+    // axon's token under its new name, its old one, or both (the new one counts); an empty one is no token.
+    const axon = (tokens: object) => parseClient(JSON.stringify({ url: 'http://h', tokens }), AXON_HARNESSES)?.token
+    expect(axon({ pi: 'old' })).toBe('old')
+    expect(axon({ axon: 'new' })).toBe('new')
+    expect(axon({ pi: 'old', axon: 'new' })).toBe('new')
+    expect(axon({ pi: 'old', axon: '' })).toBe('old')
+    expect(axon({ 'claude-code': 't' })).toBe(undefined)
     for (const text of [undefined, '', 'not json', '{"url":"hall","tokens":{"claude-code":"t"}}', '{"url":"http://h","tokens":{"pi":"t"}}']) {
       expect(parseClient(text)).toBe(null)
     }
@@ -51,6 +58,9 @@ describe('hall', () => {
     // One's own agents carry no owner; an unknown own person shows the sender's, to be safe.
     expect(messageText(message(), 'neha', 'roster send').split('\n')[0]).toBe('[message from scribe on neha-mac · Pi]')
     expect(messageText(message(), null, 'roster send').split('\n')[0]).toBe("[message from scribe on neha-mac · neha's agent · Pi]")
+    const axon = message()
+    axon.from.harness = 'axon'
+    expect(messageText(axon, 'neha', 'roster send').split('\n')[0]).toBe('[message from scribe on neha-mac · Pi]')
     const claude = message()
     claude.from.harness = 'claude-code'
     expect(messageText(claude, 'neha', 'roster send').split('\n')[0]).toBe('[message from scribe on neha-mac]')

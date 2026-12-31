@@ -1237,7 +1237,7 @@ function fakeHall(on: On): FakeHall {
     const reply = (status: number, b: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(b) } })
     const own = h.answer?.(path, body)
     if (own) return reply(own.status, own.body)
-    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: '5b63ed6105fc' })
+    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: 'd004bfdb7c97' })
     const address = `r1ckrck/r1ckrck-mbp/proj/${body?.card?.name}`
     const take = () => h.inbox.filter(m => !(body.have ?? []).includes(m.id))
     if (path === '/v1/poll' || path === '/v1/sync') {
@@ -1275,8 +1275,8 @@ test('every tool is registered before start-up work: remote control fixes a sess
   expect(w.toolsAtHostname).toEqual(['board', 'hold', 'release', 'update', 'wait', 'send', 'list', 'thread'])
 })
 
-const DOWN = "Messages to and from your other devices and Pi agents aren't getting through. A line here will say when they do."
-const BACK = 'Messages to and from your other devices and Pi agents are getting through again.'
+const DOWN = "Messages to and from your other devices and axon agents aren't getting through. A line here will say when they do."
+const BACK = 'Messages to and from your other devices and axon agents are getting through again.'
 
 test('messages down: the screen says so once after 10 minutes and once when they are back; the detail goes to the debug log', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })

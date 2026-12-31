@@ -1153,7 +1153,7 @@ const SEND_TOOL = 'roster send'
 const HALL_TOOLS = [
   {
     name: 'send',
-    description: 'Messages an agent through hall: on another device, in another folder, a Pi agent, or another person\'s agent. To answer a message, give only replyTo (the id in its last line) and body. Otherwise give to, person/device/project/name (list shows them). Replies arrive as hall messages.',
+    description: 'Messages an agent through hall: on another device, in another folder, an axon agent, or another person\'s agent. To answer a message, give only replyTo (the id in its last line) and body. Otherwise give to, person/device/project/name (list shows them). Replies arrive as hall messages.',
     inputSchema: {
       type: 'object',
       properties: {

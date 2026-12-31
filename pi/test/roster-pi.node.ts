@@ -119,7 +119,7 @@ test("the copies in lib/ match roster's hooks/", () => {
 	}
 });
 
-test("driven by baton (BATON_TASK), Pi keeps its card and sync but gets no hall tools and no message turns", async () => {
+test("driven by baton (BATON_TASK), axon keeps its card and sync but gets no hall tools and no message turns", async () => {
 	const t = setup({ mode: "rpc", env: { BATON_TASK: "task-1" } });
 	t.hall.inbox.push(message("m-9", "Can you look at the logs?"));
 	await t.fire("session_start");
@@ -133,13 +133,15 @@ test("driven by baton (BATON_TASK), Pi keeps its card and sync but gets no hall 
 	await t.fire("session_shutdown");
 });
 
-test("without a pi token in hall's client file, roster-pi registers no hall tools", async () => {
+test("without a token for axon in hall's client file, roster-pi registers no hall tools", async () => {
 	const none = setup({ hall: false });
 	assert.deepEqual([...none.tools.keys()].filter(n => n.startsWith("hall_")), []);
 	const other = setup({ hall: false });
 	mkdirSync(join(other.home, ".config", "hall"), { recursive: true });
 	writeFileSync(join(other.home, ".config", "hall", "client.json"), JSON.stringify({ url: "http://hall.test", tokens: { "claude-code": "tok-cc" } }));
 	assert.deepEqual([...setup({ hall: false, env: { HOME: other.home } }).tools.keys()].filter(n => n.startsWith("hall_")), []);
+	writeFileSync(join(other.home, ".config", "hall", "client.json"), JSON.stringify({ url: "http://hall.test", tokens: { axon: "tok-axon" } }));
+	assert.equal([...setup({ hall: false, env: { HOME: other.home } }).tools.keys()].filter(n => n.startsWith("hall_")).length, 3);
 	assert.deepEqual([...setup().tools.keys()].filter(n => n.startsWith("hall_")).sort(), ["hall_list", "hall_send", "hall_thread"]);
 });
 
@@ -154,7 +156,7 @@ test("headless, or without a client file, roster-pi makes no call; headless, its
 	}
 });
 
-test("a message wakes an idle Pi session, labelled with whose agent sent it, and is acked", async () => {
+test("a message wakes an idle axon session, labelled with whose agent sent it, and is acked", async () => {
 	const t = setup();
 	t.hall.inbox.push(message("m-1", "Take the render queue."));
 	await t.fire("session_start");
@@ -170,7 +172,7 @@ test("a message wakes an idle Pi session, labelled with whose agent sent it, and
 	assert.deepEqual(t.hall.calls.at(-1), { path: "/v1/end", body: { sessionId: "p-1" } });
 });
 
-test("one request stays open at hall: a message through it wakes an idle Pi at once; closing Pi ends it", async () => {
+test("one request stays open at hall: a message through it wakes an idle axon at once; closing axon ends it", async () => {
 	const t = setup();
 	await t.fire("session_start");
 	await t.settle();
@@ -186,7 +188,7 @@ test("one request stays open at hall: a message through it wakes an idle Pi at o
 	assert.equal(t.hall.calls.at(-1)!.path, "/v1/end");
 });
 
-test("a message a busy or driven Pi holds is not sent to it again", async () => {
+test("a message a busy or driven axon holds is not sent to it again", async () => {
 	const t = setup({ mode: "rpc", env: { BATON_TASK: "task-1" } });
 	await t.fire("session_start");
 	await t.settle();
@@ -197,7 +199,7 @@ test("a message a busy or driven Pi holds is not sent to it again", async () => 
 	await t.fire("session_shutdown");
 });
 
-test("hall restarted: Pi asks again after a second, by a short call first, and gets what came meanwhile", async () => {
+test("hall restarted: axon asks again after a second, by a short call first, and gets what came meanwhile", async () => {
 	const t = setup();
 	await t.fire("session_start");
 	await t.settle();
@@ -264,7 +266,7 @@ test("a reply needs only the message id and a body; after a restart hall is aske
 	await t.fire("session_shutdown");
 });
 
-/** A Pi whose run is aborted while hall message m-1 waits. */
+/** An axon session whose run is aborted while hall message m-1 waits. */
 async function abortedWithMessage() {
 	const t = setup();
 	t.setIdle(false);
@@ -278,7 +280,7 @@ async function abortedWithMessage() {
 	return t;
 }
 
-test("Pi closed during a run: a waiting message starts no turn and stays at hall, unacked", async () => {
+test("axon closed during a run: a waiting message starts no turn and stays at hall, unacked", async () => {
 	const t = await abortedWithMessage();
 	await t.fire("session_shutdown");
 	await t.settle();

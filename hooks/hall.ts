@@ -98,9 +98,9 @@ export async function checkApi($: $, h: Hall): Promise<void> {
 /** How long syncs must keep failing before the person is told. Measured: dropouts that heal by themselves last up to 6 minutes. */
 export const OUTAGE_TELL_MS = 600_000
 
-const MESSAGES_DOWN = "Messages to and from your other devices and Pi agents aren't getting through. A line here will say when they do."
-const MESSAGES_REFUSED = "Messages to and from your other devices and Pi agents aren't getting through: hall doesn't accept this device's key, so it needs a new one."
-const MESSAGES_BACK = 'Messages to and from your other devices and Pi agents are getting through again.'
+const MESSAGES_DOWN = "Messages to and from your other devices and axon agents aren't getting through. A line here will say when they do."
+const MESSAGES_REFUSED = "Messages to and from your other devices and axon agents aren't getting through: hall doesn't accept this device's key, so it needs a new one."
+const MESSAGES_BACK = 'Messages to and from your other devices and axon agents are getting through again.'
 
 /** A sync that failed: the detail goes to the debug log, and the person hears of it once, after OUTAGE_TELL_MS without a success. */
 async function failed($: $, h: Hall, why: string, cause: string, isKeyRefused = false): Promise<'failed'> {
@@ -125,7 +125,7 @@ export function troubleLine(h: Hall, now: number): string | null {
   if (!t) return null
   const isNow = h.lastError !== null && t.at === h.lastDownAt
   const what = isNow ? `haven't been getting through for ${age(now - t.since)}` : `last stopped getting through ${age(now - t.at)} ago, for ${age(t.at - t.since)}`
-  return `Messages to and from your other devices and Pi agents ${what}. Detail: ${new Date(t.at).toISOString()}, ${t.cause}`
+  return `Messages to and from your other devices and axon agents ${what}. Detail: ${new Date(t.at).toISOString()}, ${t.cause}`
 }
 
 /** What came of asking hall: `old` is a hall without polls, which answers at once whatever the wait. */

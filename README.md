@@ -109,7 +109,7 @@ roster-hold release gpu                                       # by the same user
 
 ### Several users or harnesses on one machine
 
-One-at-a-time resources are claimed in a folder, `~/.claude/roster/locks`. To make every OS user, Pi agent and script on the machine exclude each other, give them all the same folder: an absolute path in `lockDir` in `~/.claude/roster.json`, or `ROSTER_LOCK_DIR`.
+One-at-a-time resources are claimed in a folder, `~/.claude/roster/locks`. To make every OS user, axon agent and script on the machine exclude each other, give them all the same folder: an absolute path in `lockDir` in `~/.claude/roster.json`, or `ROSTER_LOCK_DIR`.
 
 - Make it setgid and group-writable for a group they share (`chmod 2775`, no sticky bit), and give those users `umask 002`.
 - Update every user's roster to 0.4.1 or later first. Older versions don't read `lockDir`, and clear claims that `roster-hold` keeps fresh.
@@ -164,7 +164,7 @@ These messages pass through Anthropic's servers and need a claude.ai sign-in; me
 
 ## hall
 
-hall is an optional directory and message service, run on one server, that reaches across devices, folders, harnesses and people. Claude Code sessions sync with it through roster, Pi agents through roster-pi.
+hall is an optional directory and message service, run on one server, that reaches across devices, folders, harnesses and people. Claude Code sessions sync with it through roster, sessions of axon (a coding agent built on Pi) through roster-pi.
 
 roster talks to hall only if `~/.config/hall/client.json` exists (keep it outside every repo, readable only by you) and holds a token for Claude Code:
 
@@ -180,7 +180,7 @@ With no file, roster makes no network call and the three tools below don't exist
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
 | `mcp__roster__thread` | `thread`, the id of a message in it | Every message in the thread, oldest first. |
 
-A message arrives with a first line naming the sender and its machine. It adds whose agent it is when it is another person's, and ` · Pi` for a Pi agent; hall takes both from the sender's token, so the sender can't set them:
+A message arrives with a first line naming the sender and its machine. It adds whose agent it is when it is another person's, and ` · Pi` for an axon agent; hall takes both from the sender's token, so the sender can't set them:
 
 ```
 [message from scribe on sam-laptop · sam's agent · Pi]
@@ -192,15 +192,15 @@ A busy agent gets it after its next tool call or when its turn ends. An idle one
 
 A session that closes shows offline at once, one that dies after about 25 s, and one whose machine sleeps or loses its network within 70 s. When nothing has got through for 10 minutes, the session says so in one line, and in one more once messages get through again. Messages to it wait at hall meanwhile; one it sends while hall doesn't answer fails, and the agent is told. `/roster` ends with a line on the last outage and its cause. Each failed call is in Claude Code's debug log (`claude --debug`, or `/debug` in a session), on lines with `[roster]`.
 
-### Pi agents
+### axon agents
 
-roster-pi ([`pi/`](pi/)) is the same for Pi's interactive and RPC sessions, with the `pi` token. Its tools are `hall_send`, `hall_list` and `hall_thread`; without a `pi` token it registers none, and a token added later takes a Pi restart.
+axon is the author's coding agent, built on [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent). roster-pi ([`pi/`](pi/)) is roster for its interactive and RPC sessions. It is an ordinary Pi extension, so plain Pi can load it too. It uses the `axon` token, or the `pi` one. Its tools are `hall_send`, `hall_list` and `hall_thread`; without a token it registers none, and a token added later takes a restart.
 
 - A session's name in its address is the one it had when it started, else `<project folder>-<first four characters of the session id>`.
-- A busy Pi session gets its messages when its run settles, as a new turn; after Esc, within 30 seconds.
+- A busy session gets its messages when its run settles, as a new turn; after Esc, within 30 seconds.
 - A body over about 2K tokens goes to a file, and the agent gets its first lines and the path.
 - A `bash` command matching a one-at-a-time `machine` `run` pattern takes the same claim as roster does.
-- A Pi that another tool drives over RPC (`BATON_TASK` set) keeps its card but gets no hall tools and no messages.
+- A session that another tool drives over RPC (`BATON_TASK` set) keeps its card but gets no hall tools and no messages.
 
 ## Development
 
