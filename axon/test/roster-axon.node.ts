@@ -1,11 +1,11 @@
-// roster-pi against a fake Pi, a fake hall and a temporary home folder. Run: node --test pi/test/roster-pi.node.ts
+// roster-axon against a fake Pi, a fake hall and a temporary home folder. Run: node --test axon/test/roster-axon.node.ts
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, mock, test } from "node:test";
-import { createRosterPi } from "../roster-pi.ts";
-import type { Ctx, Env, Pi } from "../roster-pi.ts";
+import { createRosterAxon } from "../roster-axon.ts";
+import type { Ctx, Env, Pi } from "../roster-axon.ts";
 
 const here = import.meta.dirname;
 const fakeType = {
@@ -23,7 +23,7 @@ const homes: string[] = [];
 after(() => { for (const h of homes) rmSync(h, { recursive: true, force: true }); });
 
 function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env?: Record<string, string> } = {}) {
-	const home = mkdtempSync(join(tmpdir(), "roster-pi-"));
+	const home = mkdtempSync(join(tmpdir(), "roster-axon-"));
 	homes.push(home);
 	const proj = join(home, "proj");
 	mkdirSync(join(proj, ".git"), { recursive: true });
@@ -101,7 +101,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 		isIdle: () => idle,
 		sessionManager: { getSessionId: () => "p-1", getSessionFile: () => sessionFile },
 	};
-	createRosterPi(pi, fakeType, env);
+	createRosterAxon(pi, fakeType, env);
 	const fire = async (event: string, e: unknown = {}) => handlers.get(event)?.(e, ctx);
 	const settle = () => new Promise(r => setTimeout(r, 20));
 	return { home, proj, tools, sent, hall, ctx, fire, settle, alive, active: () => active, setIdle: (v: boolean) => { idle = v; }, advance: (ms: number) => { now += ms; }, sessionFile };
@@ -115,7 +115,7 @@ const message = (id: string, body: string) => ({
 
 test("the copies in lib/ match roster's hooks/", () => {
 	for (const f of ["core.ts", "hall-core.ts", "hall-types.ts"]) {
-		assert.equal(readFileSync(join(here, "..", "lib", f), "utf8"), readFileSync(join(here, "..", "..", "hooks", f), "utf8"), `pi/lib/${f} differs from hooks/${f}: copy it again`);
+		assert.equal(readFileSync(join(here, "..", "lib", f), "utf8"), readFileSync(join(here, "..", "..", "hooks", f), "utf8"), `axon/lib/${f} differs from hooks/${f}: copy it again`);
 	}
 });
 
@@ -133,7 +133,7 @@ test("driven by baton (BATON_TASK), axon keeps its card and sync but gets no hal
 	await t.fire("session_shutdown");
 });
 
-test("without a token for axon in hall's client file, roster-pi registers no hall tools", async () => {
+test("without a token for axon in hall's client file, roster-axon registers no hall tools", async () => {
 	const none = setup({ hall: false });
 	assert.deepEqual([...none.tools.keys()].filter(n => n.startsWith("hall_")), []);
 	const other = setup({ hall: false });
@@ -145,7 +145,7 @@ test("without a token for axon in hall's client file, roster-pi registers no hal
 	assert.deepEqual([...setup().tools.keys()].filter(n => n.startsWith("hall_")).sort(), ["hall_list", "hall_send", "hall_thread"]);
 });
 
-test("headless, or without a client file, roster-pi makes no call; headless, its tools are off", async () => {
+test("headless, or without a client file, roster-axon makes no call; headless, its tools are off", async () => {
 	for (const o of [{ mode: "print" }, { hall: false }]) {
 		const t = setup(o);
 		await t.fire("session_start");
@@ -358,7 +358,7 @@ test("a gpu command takes the shared claim, with its process, and frees it when 
 	const claim = join(t.home, "locks", "gpu.json");
 	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "a", input: { command: "comfy-run job.json" } }), undefined);
 	const c = JSON.parse(readFileSync(claim, "utf8"));
-	assert.equal(c.sessionId, "pi:p-1");
+	assert.equal(c.sessionId, "axon:p-1");
 	assert.equal(c.pid, process.pid);
 	// Readable by every user whatever the umask (not on Windows, which has no such modes).
 	if (process.platform !== "win32") assert.equal(statSync(claim).mode & 0o777, 0o644);
@@ -389,7 +389,7 @@ test("a claim whose process runs stands however old its file; one with no proces
 	assert.ok(await t.fire("tool_call", { toolName: "bash", toolCallId: "b", input: { command: "comfy-run job.json" } }));
 	t.advance(46_000);
 	assert.equal(await t.fire("tool_call", { toolName: "bash", toolCallId: "c", input: { command: "comfy-run job.json" } }), undefined);
-	assert.equal(JSON.parse(readFileSync(claim, "utf8")).sessionId, "pi:p-1");
+	assert.equal(JSON.parse(readFileSync(claim, "utf8")).sessionId, "axon:p-1");
 	assert.equal(existsSync(`${claim}.taking`), false);
 	await t.fire("session_shutdown");
 	assert.equal(existsSync(claim), false);

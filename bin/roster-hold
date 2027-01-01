@@ -131,7 +131,7 @@ is_stale() {
   [ $(( $(date +%s) - look_at )) -ge "$two_look" ]
 }
 
-# Takers take turns through "<claim>.taking", the same guard roster and roster-pi use, and remove a claim
+# Takers take turns through "<claim>.taking", the same guard roster and roster-axon use, and remove a claim
 # only after finding it stale again under the guard. A crashed taker's guard is moved aside and removed
 # only if still old; a fresh one moved by mistake is put back.
 take_over() {

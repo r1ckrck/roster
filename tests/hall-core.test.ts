@@ -52,15 +52,15 @@ describe('hall', () => {
 
   test('a delivered message names whose agent sent it, indents the body, and says how to reply', () => {
     const [first, body, reply] = messageText(message({ kind: 'handoff' }), 'alex', 'roster send').split('\n')
-    expect(first).toBe("[message from scribe on sam-laptop · sam's agent · Pi · handoff]")
+    expect(first).toBe("[message from scribe on sam-laptop · sam's agent · axon · handoff]")
     expect(body).toBe('  Draft is ready.')
     expect(reply).toBe('[to reply: roster send, replyTo m-1]')
     // One's own agents carry no owner; an unknown own person shows the sender's, to be safe.
-    expect(messageText(message(), 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop · Pi]')
-    expect(messageText(message(), null, 'roster send').split('\n')[0]).toBe("[message from scribe on sam-laptop · sam's agent · Pi]")
+    expect(messageText(message(), 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop · axon]')
+    expect(messageText(message(), null, 'roster send').split('\n')[0]).toBe("[message from scribe on sam-laptop · sam's agent · axon]")
     const axon = message()
     axon.from.harness = 'axon'
-    expect(messageText(axon, 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop · Pi]')
+    expect(messageText(axon, 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop · axon]')
     const claude = message()
     claude.from.harness = 'claude-code'
     expect(messageText(claude, 'sam', 'roster send').split('\n')[0]).toBe('[message from scribe on sam-laptop]')

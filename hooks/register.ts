@@ -463,7 +463,7 @@ async function clearGuard($: $, s: State, guard: string): Promise<void> {
 
 /**
  * Clears a stale claim. Takers take turns through `<claim>.taking`, made by exclusive create (as roster-hold
- * and roster-pi do), and remove the claim only after reading it again, still stale, under the guard. A holder
+ * and roster-axon do), and remove the claim only after reading it again, still stale, under the guard. A holder
  * creates without the guard, so the claim is never missing while a live one exists.
  */
 async function takeOver($: $, s: State, path: string, isStale: (owner: Lock | null, mtimeMs: number) => Promise<boolean>): Promise<boolean> {

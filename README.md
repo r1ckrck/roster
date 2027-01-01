@@ -164,12 +164,12 @@ These messages pass through Anthropic's servers and need a claude.ai sign-in; me
 
 ## hall
 
-hall is an optional directory and message service, run on one server, that reaches across devices, folders, harnesses and people. Claude Code sessions sync with it through roster, sessions of axon (a coding agent built on Pi) through roster-pi.
+hall is an optional directory and message service, run on one server, that reaches across devices, folders, harnesses and people. Claude Code sessions sync with it through roster, sessions of axon (a coding agent built on Pi) through roster-axon.
 
 roster talks to hall only if `~/.config/hall/client.json` exists (keep it outside every repo, readable only by you) and holds a token for Claude Code:
 
 ```json
-{ "url": "http://<hall host>:<port>", "tokens": { "claude-code": "<token>", "pi": "<token>" } }
+{ "url": "http://<hall host>:<port>", "tokens": { "claude-code": "<token>", "axon": "<token>" } }
 ```
 
 With no file, roster makes no network call and the three tools below don't exist. `HALL_CLIENT` names another path.
@@ -180,10 +180,10 @@ With no file, roster makes no network call and the three tools below don't exist
 | `mcp__roster__list` | optional `scope` (`mine` or `all`), `project`, `device`, `online` | One line per session: address, harness, status, holds and session id. `all` shows other people's sessions, never their messages. |
 | `mcp__roster__thread` | `thread`, the id of a message in it | Every message in the thread, oldest first. |
 
-A message arrives with a first line naming the sender and its machine. It adds whose agent it is when it is another person's, and ` · Pi` for an axon agent; hall takes both from the sender's token, so the sender can't set them:
+A message arrives with a first line naming the sender and its machine. It adds whose agent it is when it is another person's, and ` · axon` for an axon agent; hall takes both from the sender's token, so the sender can't set them:
 
 ```
-[message from scribe on sam-laptop · sam's agent · Pi]
+[message from scribe on sam-laptop · sam's agent · axon]
   Draft is ready.
 [to reply: roster send, replyTo m-1]
 ```
@@ -194,7 +194,7 @@ A session that closes shows offline at once, one that dies after about 25 s, and
 
 ### axon agents
 
-axon is the author's coding agent, built on [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent). roster-pi ([`pi/`](pi/)) is roster for its interactive and RPC sessions. It is an ordinary Pi extension, so plain Pi can load it too. It uses the `axon` token, or the `pi` one. Its tools are `hall_send`, `hall_list` and `hall_thread`; without a token it registers none, and a token added later takes a restart.
+axon is the author's coding agent, built on [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent). roster-axon ([`axon/`](axon/)) is roster for its interactive and RPC sessions. It is an ordinary Pi extension, so plain Pi can load it too. It uses the `axon` token, or the `pi` one. Its tools are `hall_send`, `hall_list` and `hall_thread`; without a token it registers none, and a token added later takes a restart.
 
 - A session's name in its address is the one it had when it started, else `<project folder>-<first four characters of the session id>`.
 - A busy session gets its messages when its run settles, as a new turn; after Esc, within 30 seconds.

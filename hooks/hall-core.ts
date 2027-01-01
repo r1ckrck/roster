@@ -79,7 +79,7 @@ export function fromSync(r: SyncResponse, sessionId: string): PollResponse {
 export function messageText(m: Message, myPerson: string | null, sendTool: string): string {
   const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
   const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
-  const axon = (AXON_HARNESSES as readonly string[]).includes(m.from.harness) ? ' · Pi' : ''
+  const axon = (AXON_HARNESSES as readonly string[]).includes(m.from.harness) ? ' · axon' : ''
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
     `[message from ${name} on ${m.from.device}${whose}${axon}${kind}]`,

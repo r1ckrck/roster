@@ -1,7 +1,7 @@
-// hall api v1, from hall/src/types.ts@d004bfdb7c97
+// hall api v1, from hall/src/types.ts@c9f1db482ff8
 // Clients copy this file in, pinned. Keep the first line: its hash is what /v1/health calls "api".
 
-export type Harness = "claude-code" | "pi" | "axon";   // hall answers "pi" for axon until every client reads "axon"
+export type Harness = "claude-code" | "axon";
 
 export type Hold = {
   scope: "project" | "machine";

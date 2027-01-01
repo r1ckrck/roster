@@ -7,7 +7,7 @@ A Claude Code mod (plugin) that lets agents see each other: in one folder throug
 | Folder | Holds |
 |---|---|
 | `hooks/` | `core.ts` and `hall-core.ts` are pure logic, `register.ts` and `hall.ts` the hooks and all I/O. `hall-types.ts` is copied from the hall repo; keep its first line, whose hash hall's `/v1/health` reports. |
-| `pi/` | roster-pi, roster for axon, a coding agent built on Pi. `lib/` holds copies of `hooks/core.ts`, `hall-core.ts` and `hall-types.ts`; copy them again after a change, since its test fails when they differ. pi-kit copies this folder, pinned to a commit. |
+| `axon/` | roster-axon, roster for axon, a coding agent built on Pi. `lib/` holds copies of `hooks/core.ts`, `hall-core.ts` and `hall-types.ts`; copy them again after a change, since its test fails when they differ. pi-kit copies this folder, pinned to a commit. |
 | `bin/` | `roster-hold`, published with the plugin |
 | `server/` | The optional server desk. Published, but not part of the plugin. |
 
@@ -23,7 +23,7 @@ A Claude Code mod (plugin) that lets agents see each other: in one folder throug
 ## Working here
 
 - Stack: TypeScript on the Claude Code mod API (skill `plugin-authoring`), bash for `bin/` and `server/bin/`.
-- Run: `claude --plugin-dir .` · Check: `claude plugin validate .` · Tests: `claude plugin test .`, `node --test pi/test/roster-pi.node.ts`, and `bash tests/roster-hold.sh` for `bin/roster-hold` (about a minute). Before a release, run `claude plugin test` on Windows too: elsewhere its behaviour isn't tested.
+- Run: `claude --plugin-dir .` · Check: `claude plugin validate .` · Tests: `claude plugin test .`, `node --test axon/test/roster-axon.node.ts`, and `bash tests/roster-hold.sh` for `bin/roster-hold` (about a minute). Before a release, run `claude plugin test` on Windows too: elsewhere its behaviour isn't tested.
 - Live check: two `claude -p --plugin-dir . --settings '{"enabledPlugins":{"roster@r1ckrck-claude-mods":false}}'` sessions in two scratch folders, each with a `.claude/roster.json` pattern, one holding while the other tries. Delete `~/.claude/roster/` afterwards if it didn't exist before.
 - Seal every scratch session that runs real Claude Code, so it can't reach real sessions: its own home folder and settings, a made-up token, and `SendMessage` denied.
 - Going live: a push to `main` publishes to every device's next `claude plugin update`. `origin` pushes to git.nesh.studio and the public GitHub repo. Commit, never push; r1ckrck pushes or tells you to. Bump `version` in `.claude-plugin/plugin.json` in the release commit, since installs are cached by version. Undo: revert, bump the version again, push.

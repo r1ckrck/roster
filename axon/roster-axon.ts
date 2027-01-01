@@ -1,4 +1,4 @@
-// roster-pi: roster for axon, a coding agent built on Pi; plain Pi can load it too. hall (directory and messages) and
+// roster-axon: roster for axon, a coding agent built on Pi; plain Pi can load it too. hall (directory and messages) and
 // one-at-a-time machine claims (gpu),
 // sharing roster's logic through the copies in lib/, which a test keeps identical to roster's hooks/.
 // Plain Node: no Pi import at run time, so the tests run outside Pi; index.ts hands in what Pi provides.
@@ -19,7 +19,7 @@ const SPILL_HEAD_LINES = 20;
 const SPILL_HEAD_CHARS = 1_000;
 const SEND_TOOL = "hall_send";
 
-/** The parts of Pi's extension API roster-pi uses. */
+/** The parts of Pi's extension API roster-axon uses. */
 export type Ctx = {
 	cwd: string;
 	mode?: string;
@@ -103,7 +103,7 @@ export function rootOf(cwd: string): string {
 	}
 }
 
-export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): void {
+export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): void {
 	let s: State | null = null;
 	const home = env.get("HOME") ?? env.get("USERPROFILE") ?? homedir();
 	const claudeDir = env.get("CLAUDE_CONFIG_DIR") ?? join(home, ".claude");
@@ -115,7 +115,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 	// ---------- claims ----------
 
 	const claimPath = (st: State, resource: string) => join(st.lockDir, `${resource}.json`);
-	const ownerId = (st: State) => `pi:${st.sessionId}`;
+	const ownerId = (st: State) => `axon:${st.sessionId}`;
 
 	/** Takes a claim by exclusive create; a stale one is taken over under roster's `.taking` guard. Null when taken, else the holder's name. */
 	function claim(st: State, resource: string): string | null {
@@ -126,7 +126,7 @@ export function createRosterPi(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv): v
 				const fd = openSync(path, "wx");
 				// Readable by every user whatever the umask: another user's taker reads an unreadable claim as stale.
 				try { fchmodSync(fd, 0o644); } catch { /* Windows */ }
-				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (pi)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
+				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (axon)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
 				closeSync(fd);
 				return null;
 			} catch (err) {
