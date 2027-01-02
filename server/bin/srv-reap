@@ -12,11 +12,16 @@ for rec in "$SRV_STATE"/srv-*; do
   name=$(basename "$rec")
   pid=$(srv_get "$rec" pid)
   reason=
+  # srv-spawn writes the record before tmux starts and adds pid right after: a young record may have neither yet.
+  started=$(srv_get "$rec" started); starting=0; [ $((now - ${started:-0})) -le "$SRV_START_S" ] && starting=1
 
   if [ "$(srv_get "$rec" done)" = 1 ]; then
     reason=done
   elif ! srv_tmux has-session -t "=$name" 2>/dev/null; then
+    [ "$starting" = 1 ] && continue
     reason=gone
+  elif [ -z "$pid" ] && [ "$starting" = 1 ]; then
+    continue
   elif [ -z "$pid" ] || ! srv_alive "$rec"; then
     reason=dead
   elif [ -f "$SRV_SESSIONS/$pid.json" ]; then

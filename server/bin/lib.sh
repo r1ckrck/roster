@@ -16,6 +16,7 @@ SRV_DIR=${SRV_DIR:-/opt/desk}                      # default folder a worker sta
 SRV_STATE=${SRV_STATE:-$HOME/.local/state/srv}     # one record file per worker, plus srv.log
 SRV_SOCK=${SRV_SOCK:-srv}                          # tmux -L socket name
 SRV_MAX=${SRV_MAX:-3}                              # max concurrent workers
+SRV_START_S=${SRV_START_S:-30}                     # srv-spawn waits this long for a worker to start (seconds)
 SRV_IDLE_MAX=${SRV_IDLE_MAX:-28800}                # reap after 8h with nothing in its transcript (seconds)
 SRV_CLAUDE=${SRV_CLAUDE:-$(command -v claude || echo "$HOME/.local/bin/claude")}
 SRV_TMUX=${SRV_TMUX:-$(command -v tmux || echo /usr/bin/tmux)}

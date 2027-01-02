@@ -89,7 +89,8 @@ srv_tmux new-session -d -s "$name" -c "$dir" \
   "$SRV_CLAUDE" --name "$name" --remote-control "$name" --permission-mode auto "$prompt"
 
 pid=$(srv_tmux display -pt "=$name:" '#{pane_pid}')
-for _ in $(seq 60); do
+printf 'pid=%s\nprocStart=%s\n' "$pid" "$(awk '{print $22}' "/proc/$pid/stat")" >> "$rec"
+for _ in $(seq $((SRV_START_S * 2))); do
   [ -f "$SRV_SESSIONS/$pid.json" ] && break
   sleep 0.5
 done
@@ -99,7 +100,6 @@ if [ ! -f "$SRV_SESSIONS/$pid.json" ]; then
   rm -f "$rec"
   echo "worker did not start (screen above)" >&2; exit 6
 fi
-printf 'pid=%s\nprocStart=%s\n' "$pid" "$(awk '{print $22}' "/proc/$pid/stat")" >> "$rec"
 
 # Where hall is set up, the name goes out only once the worker is in hall's directory, so a message
 # sent to it at once finds it. Up to SRV_HALL_WAIT seconds; past that, the name goes out anyway.
