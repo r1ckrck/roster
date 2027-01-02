@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { AXON_HARNESSES, errorText, fromSync, hallCard, messageText, parseClient, projectOf, retryMs, routeOf, sendInput, sendText } from '../hooks/hall-core.ts'
+import { AXON_HARNESS, errorText, hallCard, messageText, parseClient, projectOf, retryMs, routeOf, sendInput, sendText } from '../hooks/hall-core.ts'
 import type { Card as RosterCard, Hold } from '../hooks/core.ts'
-import type { Card, Message } from '../hooks/hall-types.ts'
+import type { Message } from '../hooks/hall-types.ts'
 
 const card = (over: Partial<RosterCard> = {}): RosterCard => ({
   roster: 1, sessionId: 's-1', configDir: '/home/me/.claude', name: 'art', root: '/p/garden', cwd: '/p/garden', status: 'busy',
@@ -11,22 +11,20 @@ const card = (over: Partial<RosterCard> = {}): RosterCard => ({
 const hold = (resource: string): Hold => ({ resource, since: '2026-12-18T10:00:00.000Z', how: 'manual', files: [], filesTotal: 0 })
 const message = (over: Partial<Message> = {}): Message => ({
   id: 'm-1', thread: 'm-1', replyTo: null, kind: null,
-  from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'pi' },
+  from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'axon' },
   to: 'alex/alex-laptop/garden/art', toSession: null, fallThrough: false, body: 'Draft is ready.',
   state: 'delivered', sentAt: '2026-12-18T10:06:00.000Z', deliveredAt: null, ackedAt: null, ...over,
 })
 
 describe('hall', () => {
   test('the client file needs a url and this harness\'s token', () => {
-    expect(parseClient('{"url":"http://hall:8790/","tokens":{"claude-code":"t1","pi":"t2"}}')).toEqual({ url: 'http://hall:8790', token: 't1' })
-    // axon's token under its new name, its old one, or both (the new one counts); an empty one is no token.
-    const axon = (tokens: object) => parseClient(JSON.stringify({ url: 'http://h', tokens }), AXON_HARNESSES)?.token
-    expect(axon({ pi: 'old' })).toBe('old')
-    expect(axon({ axon: 'new' })).toBe('new')
-    expect(axon({ pi: 'old', axon: 'new' })).toBe('new')
-    expect(axon({ pi: 'old', axon: '' })).toBe('old')
+    expect(parseClient('{"url":"http://hall:8790/","tokens":{"claude-code":"t1","axon":"t2"}}')).toEqual({ url: 'http://hall:8790', token: 't1' })
+    // axon's token; an empty one is no token.
+    const axon = (tokens: object) => parseClient(JSON.stringify({ url: 'http://h', tokens }), AXON_HARNESS)?.token
+    expect(axon({ axon: 't' })).toBe('t')
+    expect(axon({ axon: '' })).toBe(undefined)
     expect(axon({ 'claude-code': 't' })).toBe(undefined)
-    for (const text of [undefined, '', 'not json', '{"url":"hall","tokens":{"claude-code":"t"}}', '{"url":"http://h","tokens":{"pi":"t"}}']) {
+    for (const text of [undefined, '', 'not json', '{"url":"hall","tokens":{"claude-code":"t"}}', '{"url":"http://h","tokens":{"axon":"t"}}']) {
       expect(parseClient(text)).toBe(null)
     }
   })
@@ -44,11 +42,6 @@ describe('hall', () => {
     expect([1, 2, 3, 4, 5, 6, 60].map(retryMs)).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
   })
 
-  test('an older hall\'s sync reads as a poll: this session\'s own address and person, and the messages', () => {
-    const at = (sessionId: string): Card => ({ ...hallCard(card({ sessionId }), { holds: [], waiting: [] }), address: `a/b/c/${sessionId}`, person: 'a' })
-    const r = fromSync({ cursor: '1', snapshot: true, now: 'n', cards: [at('x'), at('y')], gone: [], messages: [message()] }, 'y')
-    expect(r).toEqual({ address: 'a/b/c/y', person: 'a', now: 'n', messages: [message()] })
-  })
 
   test('a delivered message names whose agent sent it, indents the body, and says how to reply', () => {
     const [first, body, reply] = messageText(message({ kind: 'handoff' }), 'alex', 'roster send').split('\n')
@@ -75,11 +68,12 @@ describe('hall', () => {
   test('several sessions at an address come back as the choices to send again with', () => {
     const text = errorText(409, { error: 'ambiguous', message: '', candidates: [
       { sessionId: 'a-1', harness: 'claude-code', cwd: '/p', lastSeen: 't' },
-      { sessionId: 'b-2', harness: 'pi', cwd: '/q', lastSeen: 't' },
+      { sessionId: 'b-2', harness: 'axon', cwd: '/q', lastSeen: 't' },
     ] })
     expect(text).toContain('toSession "a-1": claude-code in /p')
-    expect(text).toContain('toSession "b-2": pi in /q')
+    expect(text).toContain('toSession "b-2": axon in /q')
     expect(errorText(404, { error: 'unknown_address', message: '' })).toContain('nobody has been at that address (or in that session) in 7 days')
+    expect(errorText(413, { error: 'too_large', message: 'body is over 65536 bytes' })).toBe('hall: refused (413 too_large): body is over 65536 bytes.')
   })
 
   test('a send needs a full address and a body', () => {

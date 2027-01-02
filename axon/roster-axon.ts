@@ -7,9 +7,9 @@ import { homedir, hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, isLockStale, isShared, matchMachine, mergeConfig, normPath, parseConfig, parseLock, shortHost } from "./lib/core.ts";
 import type { Config } from "./lib/core.ts";
-import { AXON_HARNESSES, END_TIMEOUT_MS, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, fromSync, messagesText, parseClient, projectOf, renderCards, renderThread, retryMs, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
+import { AXON_HARNESS, END_TIMEOUT_MS, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, messagesText, parseClient, projectOf, renderCards, renderThread, retryMs, routeOf, sendInput, sendText, unknownReply } from "./lib/hall-core.ts";
 import type { HallClient, Route } from "./lib/hall-core.ts";
-import type { Card, Message, PollRequest, PollResponse, SendResponse, SyncResponse } from "./lib/hall-types.ts";
+import type { Card, Health, Message, PollRequest, PollResponse, SendResponse } from "./lib/hall-types.ts";
 
 export { TICK_MS };
 /** A body longer than this (about 2K tokens) goes to the spill folder, with its first lines and a pointer. */
@@ -54,8 +54,8 @@ function pidAlive(pid: number): boolean | null {
 
 const nodeEnv: Env = { get: n => process.env[n], now: () => Date.now(), fetch: (...a) => fetch(...a), uuid: () => crypto.randomUUID(), pidAlive };
 
-/** What came of asking hall; `old`: a hall without polls. */
-type Asked = "ok" | "old" | "failed";
+/** What came of asking hall. */
+type Asked = "ok" | "failed";
 
 type State = {
 	ctx: Ctx;
@@ -126,7 +126,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 				const fd = openSync(path, "wx");
 				// Readable by every user whatever the umask: another user's taker reads an unreadable claim as stale.
 				try { fchmodSync(fd, 0o644); } catch { /* Windows */ }
-				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (axon)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
+				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name.slice(0, nameLimit)} (axon)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
 				closeSync(fd);
 				return null;
 			} catch (err) {
@@ -200,13 +200,22 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		return { status: r.status, data };
 	}
 
-	/** The session's name, or the project's with the start of the session id. hall refuses a card whose name is over 100 characters. */
-	const cardName = (name: string | undefined, root: string, sessionId: string) => (name || `${basename(root)}-${sessionId.slice(0, 4)}`).slice(0, 100);
+	/** The longest card name hall takes: its /v1/health's `limits.name` once that answers with one. */
+	let nameLimit = 100;
+	/** The session's name, or the project's with the start of the session id. */
+	const cardName = (name: string | undefined, root: string, sessionId: string) => name || `${basename(root)}-${sessionId.slice(0, 4)}`;
+
+	async function readLimits(st: State): Promise<void> {
+		try {
+			const { data } = await call<Health>(st, "GET", "/v1/health", undefined, SYNC_TIMEOUT_MS);
+			if (typeof data?.limits?.name === "number") nameLimit = data.limits.name;
+		} catch { /* until it answers, the default stands */ }
+	}
 
 	function card(st: State): Card {
 		return {
 			sessionId: st.sessionId,
-			name: st.name,
+			name: st.name.slice(0, nameLimit),
 			project: projectOf(normPath(st.root)),
 			root: normPath(st.root),
 			cwd: normPath(st.ctx.cwd),
@@ -236,13 +245,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		const mine = card(st);
 		const body: PollRequest = { card: mine, ack, have: h.inbox.map(m => m.id), ...(hold ? { wait: HOLD_S } : {}) };
 		try {
-			let { status, data } = await call<PollResponse & { error?: string }>(st, "POST", "/v1/poll", body, hold ? HOLD_TIMEOUT_MS : SYNC_TIMEOUT_MS, hold ?? undefined);
-			const isOld = status === 404 && data?.error === "not_found";
-			if (isOld) {
-				const old = await call<SyncResponse>(st, "POST", "/v1/sync", { card: mine, cursor: null, ack }, SYNC_TIMEOUT_MS);
-				status = old.status;
-				data = old.status === 200 && old.data ? fromSync(old.data, st.sessionId) : null;
-			}
+			const { status, data } = await call<PollResponse>(st, "POST", "/v1/poll", body, hold ? HOLD_TIMEOUT_MS : SYNC_TIMEOUT_MS, hold ?? undefined);
 			h.isUp = status === 200 && !!data?.messages;
 			if (!h.isUp) return "failed";
 			h.ack = h.ack.filter(id => !ack.includes(id));
@@ -254,7 +257,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 				else if (!h.inbox.some(x => x.id === m.id)) h.inbox.push(m);
 			}
 			h.synced = true;
-			return isOld ? "old" : "ok";
+			return "ok";
 		} catch {
 			if (!hold?.aborted) h.isUp = false;
 			return "failed";
@@ -285,7 +288,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 			canHold = r === "ok";
 			failures = r === "failed" ? failures + 1 : 0;
 			if (r !== "failed") deliver(st);
-			if (!canHold) await pause(r === "old" ? TICK_MS : retryMs(failures), line.signal);
+			if (!canHold) await pause(retryMs(failures), line.signal);
 			// Answered early with nothing new: never ask in a tight loop.
 			else if (hold && h.routes.size === known && env.now() - askedAt < 1_000) await pause(1_000, line.signal);
 		}
@@ -348,14 +351,14 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		s?.hall?.line?.abort();
 		s = null;
 		// Headless runs and subagents exit when their prompt is done: no sync, no holds.
-		if (env.get("PI_SUBAGENT_DEPTH") || (ctx.mode !== "tui" && ctx.mode !== "rpc")) {
+		if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
 			pi.setActiveTools?.((pi.getActiveTools?.() ?? []).filter(n => !n.startsWith("hall_")));
 			return;
 		}
 		const root = rootOf(ctx.cwd);
 		const config = mergeConfig(parseConfig(readText(join(claudeDir, "roster.json"))), parseConfig(readText(join(root, ".claude", "roster.json"))));
 		const lockDir = env.get("ROSTER_LOCK_DIR") ?? config.lockDir ?? join(claudeDir, "roster", "locks");
-		const client = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), AXON_HARNESSES);
+		const client = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), AXON_HARNESS);
 		const sessionId = ctx.sessionManager.getSessionId();
 		// Driven by baton over rpc (BATON_TASK): its card and sync stay, but it gets no hall tools and no message
 		// turns, which would run work outside baton's task. Unacked, a message stays with this session, then
@@ -372,7 +375,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		s = st;
 		st.timer = setInterval(() => { void tick(st); }, TICK_MS);
 		st.timer.unref?.();
-		if (st.hall) void listen(st);
+		if (st.hall) { void readLimits(st); void listen(st); }
 	});
 
 	// A new name reaches hall with the next tick's card.
@@ -429,7 +432,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 
 	// No token for axon in hall's client file (a device without hall): no hall tools at all. Judged once, at load;
 	// a token added later takes an axon restart.
-	const hasHall = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), AXON_HARNESSES) !== null;
+	const hasHall = parseClient(readText(env.get("HALL_CLIENT") ?? join(home, ".config", "hall", "client.json")), AXON_HARNESS) !== null;
 	if (hasHall) {
 		pi.registerTool({
 			name: SEND_TOOL,

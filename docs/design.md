@@ -22,7 +22,7 @@ The rules behind roster that `README.md` (what it does for its users) doesn't st
 ## hall
 - Each machine's cards are the truth for that machine. roster copies them to hall for viewing from elsewhere, holds included, and nothing flows back.
 - The send, list and thread tools take the same arguments and give the same results in Claude Code and axon, so one instruction serves both.
-- A session keeps one request open at hall, which answers when a message arrives or after 45 s, and carries the card. A hall before 0.9.0 can't hold one and is synced every 30 s.
+- A session keeps one request open at hall, which answers when a message arrives or after 45 s, and carries the card.
 - A message counts as acknowledged only once the main agent has been shown it, never a subagent. Until then hall keeps it, so a session that closes first leaves it for the next one at its address.
 - Message bodies are indented two spaces, so no line in one can pass for a header.
 - axon aborts its run both on Esc and when it closes, as Pi does. roster-axon therefore holds messages back after an abort until its next tick, so a closing axon doesn't take one.

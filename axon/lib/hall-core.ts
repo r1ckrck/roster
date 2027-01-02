@@ -1,9 +1,9 @@
 // hall: the shared directory and messages on homelab. Pure logic: no `$`, no I/O.
 import type { Card as RosterCard, Hold as RosterHold, Wait } from './core.ts'
-import type { Card, Candidate, Hold, Message, PollResponse, SendResponse, SyncResponse } from './hall-types.ts'
+import type { Card, Candidate, Hold, Message, SendResponse } from './hall-types.ts'
 
 /** The api hash of hall-types.ts's first line; /v1/health's `api` must match it. */
-export const HALL_API = 'd004bfdb7c97'
+export const HALL_API = '4d9751147279'
 export const HALL_HARNESS = 'claude-code'
 export const SYNC_TIMEOUT_MS = 5_000
 /** How long hall is asked to hold a poll open, its own maximum, and how long to wait for that answer. */
@@ -12,23 +12,19 @@ export const HOLD_TIMEOUT_MS = 55_000
 /** Two looks at the clock further apart than this, from a 30 s timer: the machine slept between them. */
 export const SLEPT_MS = 90_000
 export const END_TIMEOUT_MS = 700
-const MAX_BODY = 64 * 1024
 
 export type HallClient = { url: string; token: string }
 
-/** The names axon's token has in `client.json`, and its harness in a message or a card. */
-export const AXON_HARNESSES = ['axon', 'pi'] as const
+/** axon's token's name in `client.json`, and its harness in a message or a card. */
+export const AXON_HARNESS = 'axon'
 
-/**
- * `client.json` as written: `{ url, tokens: { "claude-code": "…" } }`; null when this harness has no token.
- * With several names for it, the first that has a token counts.
- */
-export function parseClient(text: string | undefined, harnesses: readonly string[] = [HALL_HARNESS]): HallClient | null {
+/** `client.json` as written: `{ url, tokens: { "claude-code": "…" } }`; null when this harness has no token. */
+export function parseClient(text: string | undefined, harness: string = HALL_HARNESS): HallClient | null {
   if (!text) return null
   try {
     const c = JSON.parse(text) as { url?: unknown; tokens?: Record<string, unknown> }
-    const token = harnesses.map(h => c.tokens?.[h]).find(t => typeof t === 'string' && t !== '')
-    if (typeof c.url !== 'string' || !/^https?:\/\//.test(c.url) || typeof token !== 'string') return null
+    const token = c.tokens?.[harness]
+    if (typeof c.url !== 'string' || !/^https?:\/\//.test(c.url) || typeof token !== 'string' || token === '') return null
     return { url: c.url.replace(/\/+$/, ''), token }
   } catch {
     return null
@@ -64,12 +60,6 @@ export function hallCard(card: RosterCard, machine: { holds: RosterHold[]; waiti
 /** The wait before asking hall again after `failures` failures in a row: 1 s, doubling to 30 s. */
 export const retryMs = (failures: number) => Math.min(30_000, 1_000 * 2 ** (failures - 1))
 
-/** A hall from before /v1/poll: its sync's answer, read as a poll's. */
-export function fromSync(r: SyncResponse, sessionId: string): PollResponse {
-  const own = r.cards.find(c => c.sessionId === sessionId)
-  return { address: own?.address ?? '', person: own?.person ?? '', now: r.now, messages: r.messages }
-}
-
 /**
  * How a hall message reaches the agent: a fixed first line naming the sender and its machine, whether it is
  * an axon agent, and its person only when that is not this session's (the trust rule turns on it: hall
@@ -79,7 +69,7 @@ export function fromSync(r: SyncResponse, sessionId: string): PollResponse {
 export function messageText(m: Message, myPerson: string | null, sendTool: string): string {
   const name = m.from.address.slice(m.from.address.lastIndexOf('/') + 1)
   const whose = m.from.person === myPerson ? '' : ` · ${m.from.person}'s agent`
-  const axon = (AXON_HARNESSES as readonly string[]).includes(m.from.harness) ? ' · axon' : ''
+  const axon = m.from.harness === AXON_HARNESS ? ' · axon' : ''
   const kind = m.kind ? ` · ${m.kind}` : ''
   return [
     `[message from ${name} on ${m.from.device}${whose}${axon}${kind}]`,
@@ -156,7 +146,7 @@ export function errorText(status: number, body: { error?: string; message?: stri
 }
 
 /**
- * A send's input, checked: the address and body within hall's limits. A reply joins the thread of the
+ * A send's input, checked: a full address and a body; hall itself refuses one over its limits. A reply joins the thread of the
  * message it answers, and goes to that message's `Route` unless the input names an address; naming a
  * session means that session while it is online, then any session at the address (fallThrough).
  */
@@ -170,7 +160,6 @@ export function sendInput(input: Record<string, unknown>, routes: ReadonlyMap<st
   if (!to && replyTo) return `hall: nothing was sent: message ${replyTo} is not known. Give to as well, the full address (the list tool shows them).`
   if (!to || to.split('/').length !== 4) return 'hall: give to as a full address, person/device/project/name (the list tool shows them).'
   if (!body.trim()) return 'hall: give a body.'
-  if (new TextEncoder().encode(body).length > MAX_BODY) return `hall: the body is over ${MAX_BODY / 1024} KiB.`
   if (input.mirror !== undefined && typeof input.mirror !== 'boolean') return 'hall: mirror is true or false; nothing was sent.'
   // A reply joins the thread of the message it answers; one unknown here started its own thread.
   const thread = replyTo ? route?.thread ?? replyTo : undefined

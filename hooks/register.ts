@@ -1,6 +1,6 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 import {
-  CARD_VERSION, HEARTBEAT_MS, HEARTBEAT_STALE_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
+  CARD_VERSION, HEARTBEAT_MS, MAX_CHANGED, MAX_HOLD_FILES, MAX_RUN_FILES, RESOURCE, TOOL_NAMES, WAIT_DEFAULT_MIN,
   WAIT_MAX_MIN, FIRST_CLAIM_MS, GUARD_STALE_MS, LOOK_MAX_MS, TICK_MS, addMachineRun, aheadInLine, attributeChanges, backgroundWaitHint, capNotes, shortHost, claimStands, isCardFresh, diffNotices, drainNotices, estimate, holdWarning,
   isCardLive, isCardRemovable, isDirty, isFreed, isInside, isLockStale, isMachineResource, isPossiblyStale, isShared, listFor,
   lockBlock, machineBlock, machineHolders, matchHolds, matchMachine, mergeConfig, normPath, overdueNudge, parseCard, projectFreeText,
@@ -27,8 +27,6 @@ const BG_WINDOW_MAX_MS = 10 * 60_000
 /** A finished command's window is kept this long: the tick looks every 30 s. */
 const WINDOW_KEEP_MS = 30 * 60_000
 
-/** A session stopped by a project hold is woken when it frees, within this long; later it only gets the note. */
-const PAUSE_WAKE_MS = 60 * 60_000
 const WAIT_POLL_MS = 5_000
 
 type State = {
@@ -76,7 +74,7 @@ type State = {
   /** Notices about this session's own holds; kept until the agent reads them. */
   personal: string[]
   warnedShared: Set<string>
-  paused: Map<string, number>
+  paused: Set<string>
   /** `/roster free` of this project's resources, from `<liveDir>/freed.txt`: shared by every Claude folder working here. */
   projectFreed: Record<string, string>
   tick: { cancel: () => void } | null
@@ -626,7 +624,7 @@ async function refreshMachine(
     const path = `${s.machineDir}/${e.name}`
     const text = await readText($, path)
     const card = text === undefined ? null : parseMachineCard(text)
-    if (card && now - (Date.parse(card.updatedAt) || 0) < HEARTBEAT_STALE_MS) fresh.add(card.sessionId)
+    if (card && isCardFresh(card, now)) fresh.add(card.sessionId)
     const ids = card ? listFor(card, s.configDir, liveIds, s.isWin) : liveIds
     if (card && isCardLive(card, ids, now)) {
       mpeers.push({ sessionId: card.sessionId, name: card.name || byId.get(card.sessionId)?.name || card.sessionId.slice(0, 8), card })
@@ -838,7 +836,7 @@ function withNotes<R extends ToolCallResult>($: $, s: State, e: { agentId?: stri
  * so a silent one is a session whose roster has stopped, and its holds would otherwise never go.
  */
 const holdersOf = (s: State, resource: string, now: number) => s.peers.filter(p =>
-  p.card && now - (Date.parse(p.card.updatedAt) || 0) < HEARTBEAT_STALE_MS &&
+  p.card && isCardFresh(p.card, now) &&
   p.card.holds.some(h => h.resource === resource && !isFreed(h, s.projectFreed)))
 
 async function lastMachineRuns($: $, s: State): Promise<MachineRun[]> {
@@ -1008,7 +1006,7 @@ async function answerTool($: $, s: State, tool: string, input: Record<string, un
     const holders = holdersOf(s, resource, now)
     // Held by a peer: no second holder, as for a command; woken when it frees.
     if (holders.length && mode === 'pause') {
-      s.paused.set(resource, now)
+      s.paused.add(resource)
       return holdWarning(resource, holders, now, 'pause', 'hold')
     }
     s.paused.delete(resource)
@@ -1244,7 +1242,7 @@ async function start($: $, cwd: string, isInteractive: boolean, hall: Hall | nul
     sessionId, name: sessionId.slice(0, 8), fixedName: null, status: 'unknown', isInteractive, isRemoteSpawn: false, startedAt: await $.clock.now(),
     humanAt: null, ready: null, notes: [], edited: [], windows: [], bgSince: null, baseline: null, shellChanged: [], dirty: null, changedFrom: 'git', tooManyUntracked: null, changed: [], holds: [],
     config: { holds: {}, machines: [], machine: {} }, peers: [], snap: null, queue: [], personal: [],
-    warnedShared: new Set(), paused: new Map(), projectFreed: {}, tick: null,
+    warnedShared: new Set(), paused: new Set(), projectFreed: {}, tick: null,
     machineDir: `${configDir}/roster/machine`, machineRunsDir: `${configDir}/roster/runs`, lockDir: `${configDir}/roster/locks`,
     freedPath: `${configDir}/roster/freed.json`,
     mholds: [], waiting: [], mpeers: [], freed: {}, liveIds: null, freshCards: new Set(), locks: new Map(), priorIds: new Set(),
@@ -1387,10 +1385,10 @@ async function tick($: $, s: State): Promise<void> {
       if (!(await wakeSelf($, s, overdueNudge(h, now)))) s.personal.push(overdueNudge(h, now))
     }
     // A project resource that stopped one of this session's commands is free: wake it, or its next step hears it.
-    for (const [r, at] of [...s.paused]) {
+    for (const r of [...s.paused]) {
       if (holdersOf(s, r, now).length) continue
       s.paused.delete(r)
-      if (now - at > PAUSE_WAKE_MS || !(await wakeSelf($, s, projectFreeText(r)))) s.personal.push(projectFreeText(r))
+      if (!(await wakeSelf($, s, projectFreeText(r)))) s.personal.push(projectFreeText(r))
     }
     // A project hold of this session's that the person freed (`/roster free`).
     for (const h of [...s.holds]) {
@@ -1412,7 +1410,7 @@ async function readMachinePeersQuick($: $, s: State, now: number): Promise<Machi
     for (const e of await $.fs.list(s.machineDir)) {
       if (e.kind !== 'file' || !e.name.endsWith('.json') || e.name.slice(0, -5) === s.sessionId) continue
       const card = parseMachineCard((await readText($, `${s.machineDir}/${e.name}`)) ?? '')
-      if (card && now - (Date.parse(card.updatedAt) || 0) < HEARTBEAT_STALE_MS) out.push({ sessionId: card.sessionId, name: card.name, card })
+      if (card && isCardFresh(card, now)) out.push({ sessionId: card.sessionId, name: card.name, card })
     }
   } catch { /* nobody to tell */ }
   return out
@@ -1604,7 +1602,7 @@ export const register: Register = (on, options) => {
         if (!holders.length) continue
         // Held by a peer: it never runs, however often it is tried. The session is woken as each frees.
         if (mode === 'pause') {
-          for (const r of resources) if (holdersOf(s, r, now).length) s.paused.set(r, now)
+          for (const r of resources) if (holdersOf(s, r, now).length) s.paused.add(r)
           for (const r of claimed) await releaseLock($, s, r)
           const queued = drainAll(s)
           return { deny: [holdWarning(resource, holders, now, 'pause'), ...(queued ? [queued] : [])].join('\n') }

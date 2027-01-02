@@ -7,7 +7,7 @@ A Claude Code mod (plugin) that lets agents see each other: in one folder throug
 | Folder | Holds |
 |---|---|
 | `hooks/` | `core.ts` and `hall-core.ts` are pure logic, `register.ts` and `hall.ts` the hooks and all I/O. `hall-types.ts` is copied from the hall repo; keep its first line, whose hash hall's `/v1/health` reports. |
-| `axon/` | roster-axon, roster for axon, a coding agent built on Pi. `lib/` holds copies of `hooks/core.ts`, `hall-core.ts` and `hall-types.ts`; copy them again after a change, since its test fails when they differ. pi-kit copies this folder, pinned to a commit. |
+| `axon/` | roster-axon, roster for axon, a coding agent built on Pi. `lib/` holds copies of `hooks/core.ts`, `hall-core.ts` and `hall-types.ts`; copy them again after a change, since its test fails when they differ. axon copies this folder, pinned to a commit. |
 | `bin/` | `roster-hold`, published with the plugin |
 | `server/` | The optional server desk. Published, but not part of the plugin. |
 

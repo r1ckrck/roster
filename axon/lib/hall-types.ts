@@ -1,4 +1,4 @@
-// hall api v1, from hall/src/types.ts@c9f1db482ff8
+// hall api v1, from hall/src/types.ts@4d9751147279
 // Clients copy this file in, pinned. Keep the first line: its hash is what /v1/health calls "api".
 
 export type Harness = "claude-code" | "axon";
@@ -120,4 +120,15 @@ export type ErrorBody = { error: ErrorCode; message: string; candidates?: Candid
 
 export type Candidate = { sessionId: string; harness: Harness; cwd: string; lastSeen: string };
 
-export type Health = { ok: true; version: string; api: string };
+export type Health = { ok: true; version: string; api: string; limits: Limits };
+
+/** hall's own limits, so a client that must cut or batch uses these instead of a copy. */
+export type Limits = {
+  body: number;          // a message body, UTF-8 bytes
+  name: number;          // a card's name and project, characters
+  request: number;       // a request body, bytes (the page input route takes more, for images)
+  text: number;          // a remote event's or input's text, characters
+  images: number;        // images per page message
+  imageBytes: number;    // one image, decoded bytes
+  batchEvents: number;   // events per batch
+};

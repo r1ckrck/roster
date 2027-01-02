@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { HALL_API } from '../hooks/hall-core.ts'
 
 // An in-memory machine: files, the engine's session list, git, and the delete command.
 // It matches the host, since the engine resolves paths the host's way before the fakes see them.
@@ -231,6 +232,24 @@ test('a held resource never runs however often it is tried; its release wakes th
   expect(run.ok).toBe(true)
   expect(run.files).toEqual(['src/a.ts'])
   expect(own(w).holds).toEqual([])
+})
+
+test('a session stopped by a project hold is woken when it frees, however long that takes', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const later = (ms: number) => new Date(T0 + ms).toISOString()
+  const w = world(on, baseFiles({
+    [`${SESSIONS}/1.json`]: registry('me-1', 'agent-me', native(ROOT), 'idle'),
+    [`${LIVE}/art-1.json`]: peerCard({ holds: [buildHold], updatedAt: later(3 * 3_600_000) }),
+    [`${ROOT}/.claude/roster.json`]: JSON.stringify({ holds: { build: ['npm run build'] } }),
+  }))
+  const sent = captureSends(on)
+  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
+  expect((await $.tool.call({ tool: 'Bash', command: 'npm run build' })).deny ?? '').toContain('This command has not run')
+  await clock.advance(2 * 3_600_000)
+  expect(sent.map(m => m.text).join('\n')).not.toContain('is free now')
+  w.files.set(`${LIVE}/art-1.json`, peerCard({ holds: [], updatedAt: later(3 * 3_600_000) }))
+  await clock.advance(30_000)
+  expect(sent.map(m => m.text).join('\n')).toContain('roster: build is free now')
 })
 
 test('/roster free lets a stuck project hold go: the command then runs, and the holder drops it', async ($, on) => {
@@ -1237,14 +1256,12 @@ function fakeHall(on: On): FakeHall {
     const reply = (status: number, b: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(b) } })
     const own = h.answer?.(path, body)
     if (own) return reply(own.status, own.body)
-    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: 'd004bfdb7c97' })
+    if (path === '/v1/health') return reply(200, { ok: true, version: '0.1.0', api: HALL_API })
     const address = `alex/alex-laptop/proj/${body?.card?.name}`
     const take = () => h.inbox.filter(m => !(body.have ?? []).includes(m.id))
-    if (path === '/v1/poll' || path === '/v1/sync') {
+    if (path === '/v1/poll') {
       h.acked.push(...(body.ack ?? []))
       h.inbox = h.inbox.filter(m => !h.acked.includes(m.id))
-    }
-    if (path === '/v1/poll') {
       if (body.wait && !take().length) {
         h.open++
         await new Promise<void>(r => wake.push(r))
@@ -1254,7 +1271,6 @@ function fakeHall(on: On): FakeHall {
       }
       return reply(200, { address, person: 'alex', now: '', messages: take() })
     }
-    if (path === '/v1/sync') return reply(200, { cursor: '1', snapshot: true, now: '', cards: [{ ...body.card, person: 'alex', address }], gone: [], messages: h.inbox })
     if (path === '/v1/end') return reply(200, { ok: true })
     return reply(404, { error: 'not_found', message: path })
   })
@@ -1263,7 +1279,7 @@ function fakeHall(on: On): FakeHall {
 
 const hallMessage = (id: string, body: string) => ({
   id, thread: id, replyTo: null, kind: null, to: 'alex/alex-laptop/proj/agent-me', toSession: null, fallThrough: false,
-  from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'pi' },
+  from: { address: 'sam/sam-laptop/notes/scribe', sessionId: 'n-9', person: 'sam', device: 'sam-laptop', harness: 'axon' },
   body, state: 'delivered', sentAt: '', deliveredAt: null, ackedAt: null,
 })
 
@@ -1455,21 +1471,6 @@ test('a reply needs only the message id and a body; one this session was not han
   expect(w.logs).toEqual([])
 })
 
-test('a mirror is refused while hall is an older api, which would deliver it', async ($, on) => {
-  mock.clock(on, { now: T0 })
-  world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
-  const h = fakeHall(on)
-  h.answer = path => (path === '/v1/health' ? { status: 200, body: { ok: true, version: '0.1.0', api: '9982b474bb57' } } : undefined)
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: false })
-  const r = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
-  expect(String(r.result)).toContain('does not take mirrors yet')
-  expect(h.calls.some(c => c.path === '/v1/messages')).toBe(false)
-  // hall is upgraded while the session runs: the next mirror goes.
-  h.answer = (path, body) => path === '/v1/messages' ? { status: 200, body: { id: body.id, state: 'mirrored', to: body.to, toSession: null } } : undefined
-  const r2 = await $.tool.call({ tool: 'mcp__roster__send', to: 'alex/alex-laptop/proj/baton-t1', body: 'the brief', mirror: true })
-  expect(String(r2.result)).toContain('never delivered')
-})
-
 test('a send to an address with several sessions lists them; the session ends at hall when it closes', async ($, on) => {
   mock.clock(on, { now: T0 })
   world(on, machineFiles({ [HALL_CLIENT]: hallClient }))
@@ -1610,26 +1611,6 @@ test('after the machine slept, the request that was open is given up and hall is
   expect(since[0]).toBeUndefined()
   expect(since).toContain(45)
   expect(mail(sent)).toContain('While you slept.')
-})
-
-test('a hall without polls is synced every 30 s, and polled once it has them', async ($, on) => {
-  const clock = mock.clock(on, { now: T0 })
-  world(on, machineFiles(idleSession))
-  const sent = captureSends(on)
-  const h = fakeHall(on)
-  h.answer = path => (path === '/v1/poll' ? { status: 404, body: { error: 'not_found', message: 'no route POST /v1/poll' } } : undefined)
-  await $.session.start({ cwd: native(ROOT), surface: null, isInteractive: true })
-  await clock.advance(1)
-  h.deliver(hallMessage('m-1', 'By sync.'))
-  for (let i = 0; i < 4; i++) await clock.advance(30_000)
-  expect(mail(sent)).toContain('By sync.')
-  expect(h.acked).toContain('m-1')
-  const syncs = h.calls.filter(c => c.path === '/v1/sync').length
-  expect(syncs >= 4 && syncs <= 8).toBe(true)
-  h.answer = undefined
-  await clock.advance(30_000)
-  await clock.advance(1)
-  expect(h.open).toBe(1)
 })
 
 test('closing the session ends it at hall, and nothing asks again', async ($, on) => {

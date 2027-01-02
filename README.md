@@ -25,7 +25,7 @@ Needs Claude Code 2.1.339 or later (the mod API is early access). Peer messaging
 | A session opens | Writes its card and gives the agent a short note: its name, where the cards are, one line per agent already there. |
 | The agent changes a file | Adds it to the card, whether an edit tool or a shell command changed it. Committed files drop off, whoever commits them. |
 | The agent edits a file a peer has also changed | Adds one line after the edit, once per file and peer. Both can keep editing. |
-| A command needs a resource a peer holds | Stops it, naming the holder and how long they have had it. Trying again doesn't get past it. roster tells the agent when the resource is free, and wakes it if its turn is over (for a project resource, within an hour of its last try). |
+| A command needs a resource a peer holds | Stops it, naming the holder and how long they have had it. Trying again doesn't get past it. roster tells the agent when the resource is free, and wakes it if its turn is over. |
 | A command holds a resource | Marks the hold on the card while it runs, then records the run: who, when, whether it worked, which changed files went in. |
 | A peer joins, leaves, takes or frees a hold | One line on the agent's next tool call or prompt. |
 | Another session asks to hear when this one is done (SendMessage with `notify_when_idle`) | Shows Claude Code's long notice about it as "Another session will be told when this one is done." |
@@ -194,7 +194,7 @@ A session that closes shows offline at once, one that dies after about 25 s, and
 
 ### axon agents
 
-axon is the author's coding agent, built on [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent). roster-axon ([`axon/`](axon/)) is roster for its interactive and RPC sessions. It is an ordinary Pi extension, so plain Pi can load it too. It uses the `axon` token, or the `pi` one. Its tools are `hall_send`, `hall_list` and `hall_thread`; without a token it registers none, and a token added later takes a restart.
+axon is the author's coding agent, built on [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent). roster-axon ([`axon/`](axon/)) is roster for its interactive and RPC sessions. It is an ordinary Pi extension, so plain Pi can load it too. It uses the `axon` token. Its tools are `hall_send`, `hall_list` and `hall_thread`; without a token it registers none, and a token added later takes a restart.
 
 - A session's name in its address is the one it had when it started, else `<project folder>-<first four characters of the session id>`.
 - A busy session gets its messages when its run settles, as a new turn; after Esc, within 30 seconds.

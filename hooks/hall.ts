@@ -1,12 +1,12 @@
 // hall: the shared directory and messages on homelab. The calls; register.ts decides when.
 import type { EngineInterface } from 'claude-code'
 import {
-  END_TIMEOUT_MS, HALL_API, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, fromSync, parseClient, renderCards, renderThread, retryMs, routeOf, sendInput,
+  END_TIMEOUT_MS, HALL_API, HOLD_S, HOLD_TIMEOUT_MS, SLEPT_MS, SYNC_TIMEOUT_MS, errorText, parseClient, renderCards, renderThread, retryMs, routeOf, sendInput,
   sendText, unknownReply,
 } from './hall-core.ts'
-import { TICK_MS, age } from './core.ts'
+import { age } from './core.ts'
 import type { HallClient, Route } from './hall-core.ts'
-import type { Card, Health, Message, PollRequest, PollResponse, SendResponse, SyncResponse } from './hall-types.ts'
+import type { Card, Health, Message, PollRequest, PollResponse, SendResponse } from './hall-types.ts'
 
 type $ = EngineInterface
 
@@ -41,8 +41,6 @@ export type Hall = {
   isPersonTold: boolean
   /** The last failure, for /roster: one the person was told of is replaced only by another such. */
   trouble: { since: number; at: number; cause: string; isTold: boolean } | null
-  /** The api /v1/health reported at start, null until it answers. */
-  api: string | null
 }
 
 /** hall for this session, or null: without a client file and a token for this harness, roster never calls it. */
@@ -50,7 +48,7 @@ export async function openHall($: $, home: string): Promise<Hall | null> {
   const path = (await $.env.get('HALL_CLIENT')) ?? `${home}/.config/hall/client.json`
   const client = parseClient(await $.fs.read(path).catch(() => undefined))
   if (!client) return null
-  return { client, routes: new Map(), inbox: [], shown: new Set(), ack: [], handing: new Set(), line: null, sentCard: null, synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null, api: null }
+  return { client, routes: new Map(), inbox: [], shown: new Set(), ack: [], handing: new Set(), line: null, sentCard: null, synced: new Set(), ended: new Set(), address: null, person: null, inflight: null, lastError: null, downSince: null, lastDownAt: null, isPersonTold: false, trouble: null }
 }
 
 /** The technical detail behind a plain line: the debug log alone, never the screen. */
@@ -90,7 +88,6 @@ async function callHeld<T>($: $, h: Hall, path: string, body: unknown, signal: A
 export async function checkApi($: $, h: Hall): Promise<void> {
   try {
     const { data } = await call<Health>($, h, 'GET', '/v1/health', undefined, SYNC_TIMEOUT_MS)
-    h.api = data?.api ?? null
     if (data?.api && data.api !== HALL_API) detail($, `hall serves api ${data.api}; roster was built for ${HALL_API}`)
   } catch { /* the next sync says whether hall is there */ }
 }
@@ -128,8 +125,8 @@ export function troubleLine(h: Hall, now: number): string | null {
   return `Messages to and from your other devices and axon agents ${what}. Detail: ${new Date(t.at).toISOString()}, ${t.cause}`
 }
 
-/** What came of asking hall: `old` is a hall without polls, which answers at once whatever the wait. */
-type Asked = 'ok' | 'old' | 'failed'
+/** What came of asking hall. */
+type Asked = 'ok' | 'failed'
 type Refusal = { error?: string; message?: string }
 
 /** A short call: this card and the acks in, this session's messages out. False when it failed. */
@@ -148,15 +145,9 @@ async function ask($: $, h: Hall, card: Card, hold: AbortSignal | null): Promise
   const ack = h.ack.slice()
   const body: PollRequest = { card, ack, have: [...h.inbox.map(m => m.id), ...h.handing], ...(hold ? { wait: HOLD_S } : {}) }
   try {
-    let { status, data } = hold
+    const { status, data } = hold
       ? await callHeld<PollResponse & Refusal>($, h, '/v1/poll', body, hold)
       : await call<PollResponse & Refusal>($, h, 'POST', '/v1/poll', body, SYNC_TIMEOUT_MS)
-    const isOld = status === 404 && data?.error === 'not_found'
-    if (isOld) {
-      const old = await call<SyncResponse & Refusal>($, h, 'POST', '/v1/sync', { card, cursor: null, ack }, SYNC_TIMEOUT_MS)
-      status = old.status
-      data = old.status === 200 && old.data ? fromSync(old.data, card.sessionId) : (old.data as Refusal as PollResponse & Refusal)
-    }
     if (hold?.aborted) return 'failed'
     if (status !== 200 || !data?.messages) {
       const why = `${status}${data?.error ? ` ${data.error}` : ''}${data?.message ? `: ${data.message}` : ''}`
@@ -178,7 +169,7 @@ async function ask($: $, h: Hall, card: Card, hold: AbortSignal | null): Promise
     h.downSince = null
     h.lastDownAt = null
     h.isPersonTold = false
-    return isOld ? 'old' : 'ok'
+    return 'ok'
   } catch (err) {
     if (hold?.aborted) return 'failed'
     return await failed($, h, 'hall did not answer', String(err))
@@ -213,7 +204,7 @@ export function listen($: $, h: Hall, cardNow: () => Promise<Card>, arrived: () 
       isUp = r === 'ok'
       failures = r === 'failed' ? failures + 1 : 0
       if (r !== 'failed') await arrived()
-      if (!isUp) await $.clock.sleep(r === 'old' ? TICK_MS : retryMs(failures), { signal: line.signal })
+      if (!isUp) await $.clock.sleep(retryMs(failures), { signal: line.signal })
       // Answered early with nothing new, as when a /clear ended the id it was held for: never ask in a tight loop.
       else if (hold && h.routes.size === known && (await $.clock.now()) - askedAt < 1_000) await $.clock.sleep(1_000, { signal: line.signal })
     }
@@ -243,9 +234,6 @@ export async function endSession($: $, h: Hall, sessionId: string, timeoutMs = E
   await call($, h, 'POST', '/v1/end', { sessionId }, timeoutMs).catch(() => {})
 }
 
-/** hall api 9982b474bb57 (0.1) ignores the mirror flag and would deliver the copy; every later api takes it. */
-const takesMirrors = (api: string | null) => api !== null && api !== '9982b474bb57'
-
 export async function send($: $, h: Hall, from: string, input: Record<string, unknown>, newId: string, card: Card): Promise<string> {
   // Not handed to this session (a /clear or a restart since): hall still knows who sent it.
   const unknown = unknownReply(input, h.routes)
@@ -260,10 +248,6 @@ export async function send($: $, h: Hall, from: string, input: Record<string, un
   }
   const req = sendInput(input, h.routes)
   if (typeof req === 'string') return req
-  // An older hall ignores the flag and delivers the copy: a mirror goes only to the api it was built for.
-  // Checked again while it is unknown or old: hall may have been upgraded since.
-  if (req.mirror && !takesMirrors(h.api)) await checkApi($, h)
-  if (req.mirror && !takesMirrors(h.api)) return `hall: nothing was sent: this hall (api ${h.api ?? 'unknown'}) does not take mirrors yet, and would deliver it.`
   if (!h.synced.has(from) && !(await sync($, h, card))) return `hall: nothing was sent: ${h.lastError ?? 'hall did not answer'}.`
   // The same id twice: a send that timed out after hall stored it is not sent again.
   for (let attempt = 0; ; attempt++) {

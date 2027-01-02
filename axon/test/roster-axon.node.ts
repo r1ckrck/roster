@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, mock, test } from "node:test";
 import { createRosterAxon } from "../roster-axon.ts";
+import { HALL_API } from "../lib/hall-core.ts";
 import type { Ctx, Env, Pi } from "../roster-axon.ts";
 
 const here = import.meta.dirname;
@@ -29,7 +30,7 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 	mkdirSync(join(proj, ".git"), { recursive: true });
 	if (opts.hall !== false) {
 		mkdirSync(join(home, ".config", "hall"), { recursive: true });
-		writeFileSync(join(home, ".config", "hall", "client.json"), JSON.stringify({ url: "http://hall.test", tokens: { pi: "tok-pi" } }));
+		writeFileSync(join(home, ".config", "hall", "client.json"), JSON.stringify({ url: "http://hall.test", tokens: { axon: "tok-axon" } }));
 	}
 	const claudeConfig = opts.claudeConfig ?? { machine: { gpu: ["comfy-run"] }, lockDir: join(home, "locks") };
 	mkdirSync(join(home, ".claude"), { recursive: true });
@@ -53,7 +54,8 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 		/** Polls held open now. */
 		open: 0,
 		isAway: false,
-		hasPolls: true,
+		/** What /v1/health answers; null: not found, as from a hall that has none. */
+		health: null as object | null,
 		deliver(m: any) { hall.inbox.push(m); hall.release(); },
 		/** Answers the held polls as things stand. */
 		release() { for (const w of wake.splice(0)) w(); },
@@ -73,10 +75,10 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 			const reply = (status: number, b: unknown) => new Response(JSON.stringify(b), { status });
 			const address = `sam/render-box/proj/${body?.card?.name}`;
 			const take = () => hall.inbox.filter(m => !(body.have ?? []).includes(m.id));
-			if ((path === "/v1/poll" && hall.hasPolls) || path === "/v1/sync") {
+			if (path === "/v1/health" && hall.health) return reply(200, hall.health);
+			if (path === "/v1/poll") {
 				hall.acked.push(...(body.ack ?? []));
 				hall.inbox = hall.inbox.filter(m => !hall.acked.includes(m.id));
-				if (path === "/v1/sync") return reply(200, { cursor: "c", snapshot: true, now: "", cards: [{ ...body.card, person: "sam", address }], gone: [], messages: hall.inbox });
 				if (body.wait && !take().length) {
 					hall.open++;
 					await new Promise<void>((resolve, reject) => {
@@ -117,6 +119,11 @@ test("the copies in lib/ match roster's hooks/", () => {
 	for (const f of ["core.ts", "hall-core.ts", "hall-types.ts"]) {
 		assert.equal(readFileSync(join(here, "..", "lib", f), "utf8"), readFileSync(join(here, "..", "..", "hooks", f), "utf8"), `axon/lib/${f} differs from hooks/${f}: copy it again`);
 	}
+});
+
+test("HALL_API is the hash on hall-types.ts's first line", () => {
+	const first = readFileSync(join(here, "..", "..", "hooks", "hall-types.ts"), "utf8").split("\n")[0]!;
+	assert.equal(first.slice(first.lastIndexOf("@") + 1), HALL_API);
 });
 
 test("driven by baton (BATON_TASK), axon keeps its card and sync but gets no hall tools and no message turns", async () => {
@@ -177,7 +184,7 @@ test("one request stays open at hall: a message through it wakes an idle axon at
 	await t.fire("session_start");
 	await t.settle();
 	assert.equal(t.hall.open, 1);
-	assert.deepEqual(t.hall.calls.map(c => c.body.wait), [undefined, 45]);
+	assert.deepEqual(t.hall.calls.filter(c => c.path === "/v1/poll").map(c => c.body.wait), [undefined, 45]);
 	t.hall.deliver(message("m-1", "Now?"));
 	await t.settle();
 	assert.equal(t.sent.length, 1);
@@ -232,18 +239,6 @@ test("after the machine slept, the request that was open is given up and hall is
 	assert.equal(t.hall.calls[before]!.body.wait, undefined);
 	assert.equal(t.sent.length, 1);
 	assert.equal(t.hall.open, 1);
-	await t.fire("session_shutdown");
-});
-
-test("a hall without polls is synced instead", async () => {
-	const t = setup();
-	t.hall.hasPolls = false;
-	t.hall.inbox.push(message("m-1", "By sync."));
-	await t.fire("session_start");
-	await t.settle();
-	assert.equal(t.sent.length, 1);
-	assert.match(t.sent[0]!.content, /alex's agent\]/);
-	assert.ok(t.hall.acked.includes("m-1"));
 	await t.fire("session_shutdown");
 });
 
@@ -320,6 +315,18 @@ test("a session renamed while it runs has its new name on the card at the next t
 	}
 	await t.fire("session_shutdown");
 	await t.fire("session_info_changed", { type: "session_info_changed", name: "late" });
+});
+
+test("a card name is cut at hall's limits.name from /v1/health", async t0 => {
+	t0.mock.timers.enable({ apis: ["setInterval"] });
+	const t = setup();
+	t.hall.health = { ok: true, version: "x", api: HALL_API, limits: { name: 5 } };
+	await t.fire("session_start");
+	await t.settle();
+	t0.mock.timers.tick(30_000);
+	await t.settle();
+	assert.equal(t.hall.calls.filter(c => c.path === "/v1/poll").at(-1)!.body.card.name, "draft");
+	await t.fire("session_shutdown");
 });
 
 test("a busy session gets its messages when its run settles, and a long body goes to the spill folder", async () => {

@@ -789,10 +789,9 @@ export function lockBlock(resource: string, name: string): string {
 }
 
 /**
- * The claim on a one-at-a-time resource, in `roster/locks/<resource>.json`:
- * created only where absent, so two sessions never both hold it.
+ * The claim on a one-at-a-time resource, in `roster/locks/<resource>.json`: created only where absent, so two
+ * sessions never both hold it. `pid`, `host` and `user` name the holding process, so a taker on the same host can see it run.
  */
-/** A claim. `pid`, `host` and `user` name the holding process, so a taker on the same host can see it run. */
 export type Lock = { sessionId: string; name: string; since: string; pid?: number; host?: string; user?: string }
 
 /** A host name as every holder writes it: lower case, before the first dot (`Alex-Laptop.local` → `alex-laptop`). */
