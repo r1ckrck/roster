@@ -3,7 +3,7 @@ import type { Card as RosterCard, Hold as RosterHold, Wait } from './core.ts'
 import type { Card, Candidate, Hold, Message, SendResponse } from './hall-types.ts'
 
 /** The api hash of hall-types.ts's first line; /v1/health's `api` must match it. */
-export const HALL_API = '4d9751147279'
+export const HALL_API = '1723ba36709e'
 export const HALL_HARNESS = 'claude-code'
 export const SYNC_TIMEOUT_MS = 5_000
 /** How long hall is asked to hold a poll open, its own maximum, and how long to wait for that answer. */

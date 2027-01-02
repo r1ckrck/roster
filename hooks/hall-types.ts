@@ -1,4 +1,4 @@
-// hall api v1, from hall/src/types.ts@4d9751147279
+// hall api v1, from hall/src/types.ts@1723ba36709e
 // Clients copy this file in, pinned. Keep the first line: its hash is what /v1/health calls "api".
 
 export type Harness = "claude-code" | "axon";
@@ -128,6 +128,7 @@ export type Limits = {
   name: number;          // a card's name and project, characters
   request: number;       // a request body, bytes (the page input route takes more, for images)
   text: number;          // a remote event's or input's text, characters
+  diff: number;          // a diff event's text, characters
   images: number;        // images per page message
   imageBytes: number;    // one image, decoded bytes
   batchEvents: number;   // events per batch

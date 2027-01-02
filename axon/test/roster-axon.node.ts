@@ -54,8 +54,8 @@ function setup(opts: { hall?: boolean; mode?: string; claudeConfig?: object; env
 		/** Polls held open now. */
 		open: 0,
 		isAway: false,
-		/** What /v1/health answers; null: not found, as from a hall that has none. */
-		health: null as object | null,
+		/** What /v1/health answers; null: not found. */
+		health: { ok: true, version: "x", api: HALL_API, limits: { name: 100 } } as object | null,
 		deliver(m: any) { hall.inbox.push(m); hall.release(); },
 		/** Answers the held polls as things stand. */
 		release() { for (const w of wake.splice(0)) w(); },
@@ -119,6 +119,12 @@ test("the copies in lib/ match roster's hooks/", () => {
 	for (const f of ["core.ts", "hall-core.ts", "hall-types.ts"]) {
 		assert.equal(readFileSync(join(here, "..", "lib", f), "utf8"), readFileSync(join(here, "..", "..", "hooks", f), "utf8"), `axon/lib/${f} differs from hooks/${f}: copy it again`);
 	}
+});
+
+test("hall-types.ts is hall's own src/types.ts, when the hall project is beside roster", (t) => {
+	const hall = join(here, "..", "..", "..", "hall", "src", "types.ts");
+	if (!existsSync(hall)) return t.skip("no hall project beside roster");
+	assert.equal(readFileSync(join(here, "..", "..", "hooks", "hall-types.ts"), "utf8"), readFileSync(hall, "utf8"), "copy hall's src/types.ts into hooks/ and axon/lib/, and set HALL_API");
 });
 
 test("HALL_API is the hash on hall-types.ts's first line", () => {

@@ -126,7 +126,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 				const fd = openSync(path, "wx");
 				// Readable by every user whatever the umask: another user's taker reads an unreadable claim as stale.
 				try { fchmodSync(fd, 0o644); } catch { /* Windows */ }
-				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name.slice(0, nameLimit)} (axon)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
+				writeSync(fd, JSON.stringify({ sessionId: ownerId(st), name: `${st.name} (axon)`, since: iso(env.now()), pid: process.pid, host: myHost, user: myUser }));
 				closeSync(fd);
 				return null;
 			} catch (err) {
@@ -200,8 +200,8 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		return { status: r.status, data };
 	}
 
-	/** The longest card name hall takes: its /v1/health's `limits.name` once that answers with one. */
-	let nameLimit = 100;
+	/** The longest card name hall takes, from its /v1/health's `limits.name`; no card goes to hall before it is known. */
+	let nameLimit: number | null = null;
 	/** The session's name, or the project's with the start of the session id. */
 	const cardName = (name: string | undefined, root: string, sessionId: string) => name || `${basename(root)}-${sessionId.slice(0, 4)}`;
 
@@ -209,13 +209,13 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		try {
 			const { data } = await call<Health>(st, "GET", "/v1/health", undefined, SYNC_TIMEOUT_MS);
 			if (typeof data?.limits?.name === "number") nameLimit = data.limits.name;
-		} catch { /* until it answers, the default stands */ }
+		} catch { /* asked again before the next call */ }
 	}
 
-	function card(st: State): Card {
+	function card(st: State, limit: number): Card {
 		return {
 			sessionId: st.sessionId,
-			name: st.name.slice(0, nameLimit),
+			name: st.name.slice(0, limit),
 			project: projectOf(normPath(st.root)),
 			root: normPath(st.root),
 			cwd: normPath(st.ctx.cwd),
@@ -241,8 +241,10 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 	/** Asks hall for this session's messages: at once, or with `hold` once one arrives or HOLD_S has passed. */
 	async function ask(st: State, hold: AbortSignal | null): Promise<Asked> {
 		const h = st.hall!;
+		if (nameLimit === null) await readLimits(st);
+		if (nameLimit === null) return "failed";
 		const ack = h.ack.slice();
-		const mine = card(st);
+		const mine = card(st, nameLimit);
 		const body: PollRequest = { card: mine, ack, have: h.inbox.map(m => m.id), ...(hold ? { wait: HOLD_S } : {}) };
 		try {
 			const { status, data } = await call<PollResponse>(st, "POST", "/v1/poll", body, hold ? HOLD_TIMEOUT_MS : SYNC_TIMEOUT_MS, hold ?? undefined);
@@ -340,7 +342,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		// The request that was open when the machine went to sleep may be dead without this side knowing.
 		if (slept) { void listen(st); return; }
 		// While hall is away the listener asks again, with the card as it is then.
-		if (h.isUp && (h.ack.length || JSON.stringify(card(st)) !== h.sentCard)) await sync(st);
+		if (h.isUp && nameLimit !== null && (h.ack.length || JSON.stringify(card(st, nameLimit)) !== h.sentCard)) await sync(st);
 		deliver(st);
 	}
 
@@ -375,7 +377,7 @@ export function createRosterAxon(pi: Pi, Type: TypeBuilder, env: Env = nodeEnv):
 		s = st;
 		st.timer = setInterval(() => { void tick(st); }, TICK_MS);
 		st.timer.unref?.();
-		if (st.hall) { void readLimits(st); void listen(st); }
+		if (st.hall) void listen(st);
 	});
 
 	// A new name reaches hall with the next tick's card.
